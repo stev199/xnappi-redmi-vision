@@ -24,6 +24,18 @@ enum class HeatmapPalette(val code: Int, val label: String) {
     CRIMSON(2, "Crimson")
 }
 
+enum class AnalysisResolution(val width: Int, val height: Int, val label: String) {
+    SD_480P(640, 480, "480p Fast"),
+    HD_720P(1280, 720, "720p 50m"),
+    FHD_1080P(1920, 1080, "1080p Ultra")
+}
+
+enum class TripwireDirection(val label: String) {
+    ANY("Any Dir"),
+    A_TO_B("A -> B"),
+    B_TO_A("B -> A")
+}
+
 data class RoiConfig(
     val id: Int,
     val name: String,
@@ -34,14 +46,55 @@ data class RoiConfig(
     val enabled: Boolean = true,
     val isMask: Boolean = false,
     val colorHex: Long = 0xFF38BDF8,
-    val motionEnergy: Float = 0f
+    val motionEnergy: Float = 0f,
+    val useGlobalConfig: Boolean = false,
+    val sensitivity: Int = 76,
+    val minAreaPct: Float = 0.22f,
+    val confidenceThreshold: Float = 0.30f,
+    val paceFps: Int = 15,
+    val detectPerson: Boolean = true,
+    val detectCar: Boolean = true,
+    val detectAnimal: Boolean = true,
+    val dwellSeconds: Int = 0,
+    val cooldownSec: Int = 6
 ) {
     fun normalized(): RoiConfig {
-        val nx0 = minOf(x0, x1).coerceIn(0.02f, 0.96f)
-        val ny0 = minOf(y0, y1).coerceIn(0.02f, 0.96f)
-        val nx1 = maxOf(x0, x1).coerceIn(nx0 + 0.04f, 0.98f)
-        val ny1 = maxOf(y0, y1).coerceIn(ny0 + 0.04f, 0.98f)
-        return copy(x0 = nx0, y0 = ny0, x1 = nx1, y1 = ny1)
+        val nx0 = minOf(x0, x1).coerceIn(0.01f, 0.95f)
+        val ny0 = minOf(y0, y1).coerceIn(0.01f, 0.95f)
+        val nx1 = maxOf(x0, x1).coerceIn(nx0 + 0.05f, 0.99f)
+        val ny1 = maxOf(y0, y1).coerceIn(ny0 + 0.05f, 0.99f)
+        return copy(
+            x0 = nx0,
+            y0 = ny0,
+            x1 = nx1,
+            y1 = ny1,
+            sensitivity = sensitivity.coerceIn(1, 100),
+            minAreaPct = minAreaPct.coerceIn(0.05f, 4.0f),
+            confidenceThreshold = confidenceThreshold.coerceIn(0.15f, 0.90f),
+            paceFps = paceFps.coerceIn(1, 30),
+            dwellSeconds = dwellSeconds.coerceIn(0, 15),
+            cooldownSec = cooldownSec.coerceIn(2, 60)
+        )
+    }
+
+    fun effectiveSensitivity(global: SensitivityProfile): Int =
+        if (useGlobalConfig) global.sensitivity else sensitivity
+
+    fun effectiveMinAreaPct(global: SensitivityProfile): Float =
+        if (useGlobalConfig) global.minAreaPct else minAreaPct
+
+    fun effectiveConfidence(global: SensitivityProfile): Float =
+        if (useGlobalConfig) global.confidenceThreshold else confidenceThreshold
+
+    fun allowsCategory(cat: TargetCategory, global: SensitivityProfile): Boolean {
+        val p = if (useGlobalConfig) global.detectPerson else detectPerson
+        val c = if (useGlobalConfig) global.detectCar else detectCar
+        val a = if (useGlobalConfig) global.detectAnimal else detectAnimal
+        return when (cat) {
+            TargetCategory.PERSON -> p
+            TargetCategory.CAR -> c
+            TargetCategory.ANIMAL -> a
+        }
     }
 }
 
@@ -51,7 +104,8 @@ data class TripwireLine(
     val y0: Float = 0.62f,
     val x1: Float = 0.82f,
     val y1: Float = 0.62f,
-    val crossingCount: Int = 0
+    val crossingCount: Int = 0,
+    val direction: TripwireDirection = TripwireDirection.ANY
 )
 
 data class DetectionBox(
@@ -76,7 +130,7 @@ data class TrackTrail(
 data class SensitivityProfile(
     val sensitivity: Int = 76,
     val minAreaPct: Float = 0.22f,
-    val confidenceThreshold: Float = 0.32f,
+    val confidenceThreshold: Float = 0.30f,
     val strideStep: Int = 2,
     val detectPerson: Boolean = true,
     val detectCar: Boolean = true,
@@ -84,6 +138,16 @@ data class SensitivityProfile(
     val nightBoostGain: Float = 1.0f,
     val autoNightBoost: Boolean = true,
     val dwellSeconds: Int = 0,
+    val cameraTargetFps: Int = 30,
+    val processingTargetFps: Int = 15,
+    val analysisResolution: AnalysisResolution = AnalysisResolution.SD_480P,
+    val useFrontCamera: Boolean = false,
+    val exposureEv: Int = 0,
+    val enableDualScaleScan: Boolean = true,
+    val nmsIouThreshold: Float = 0.45f,
+    val minBoxSizePct: Float = 1.2f,
+    val maxBoxSizePct: Float = 94f,
+    val detectionHoldMs: Int = 1800,
     val calibratedFrom: String = "Default"
 )
 
@@ -104,6 +168,7 @@ data class MotionAnalysis(
     val cropY1: Float,
     val activePixelRatio: Float,
     val avgLuma: Float,
+    val stage1Ms: Float,
     val perRoiEnergy: FloatArray
 )
 
@@ -132,6 +197,30 @@ data class ChipsetInfo(
     val benchmarkSummary: String = ""
 )
 
+data class SystemTelemetry(
+    val cpuUsagePct: Int = 0,
+    val cpuFreqMhz: Int = 0,
+    val gpuUsagePct: Int = 0,
+    val gpuSource: String = "Est",
+    val ramUsedMb: Int = 0,
+    val ramTotalMb: Int = 0,
+    val batteryPct: Int = 100,
+    val batteryTempC: Float = 30f,
+    val stage1Ms: Float = 0f,
+    val stage2Ms: Float = 0f
+)
+
+data class VideoPlaybackState(
+    val isPlaying: Boolean = true,
+    val loopEnabled: Boolean = true,
+    val speedMultiplier: Float = 1.0f,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val decoderBackend: String = "50m Sim",
+    val videoWidth: Int = 640,
+    val videoHeight: Int = 360
+)
+
 data class PushSettings(
     val localNotificationsEnabled: Boolean = true,
     val remoteNtfyTopic: String = "",
@@ -140,5 +229,9 @@ data class PushSettings(
     val saveVideoClips: Boolean = true,
     val clipDurationSec: Int = 10,
     val cooldownSec: Int = 6,
-    val playSirenOnDetect: Boolean = false
+    val playSirenOnDetect: Boolean = false,
+    val jpegQuality: Int = 85,
+    val quietHoursEnabled: Boolean = false,
+    val quietStartHour: Int = 23,
+    val quietEndHour: Int = 7
 )

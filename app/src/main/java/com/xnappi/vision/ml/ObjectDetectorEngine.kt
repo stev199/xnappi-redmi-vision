@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import com.xnappi.vision.model.AcceleratorMode
 import com.xnappi.vision.model.DetectionBox
+import com.xnappi.vision.model.RoiConfig
 import com.xnappi.vision.model.SensitivityProfile
 import com.xnappi.vision.model.TargetCategory
 import org.tensorflow.lite.Delegate
@@ -15,14 +16,17 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 class ObjectDetectorEngine(private val context: Context) {
 
     companion object {
         const val INPUT_SIZE = 300
-        private const val NUM_DETECTIONS = 10
         private const val MODEL_ASSET = "detect.tflite"
         private const val LABELS_ASSET = "labelmap.txt"
+        private const val NUM_DETECTIONS = 10
 
         fun mapLabelToCategory(rawLabel: String): TargetCategory? {
             return when (rawLabel.trim().lowercase()) {
@@ -34,15 +38,40 @@ class ObjectDetectorEngine(private val context: Context) {
             }
         }
 
-        fun estimateDistanceMeters(boxHeightNorm: Float, category: TargetCategory): Int {
-            val realHeightM = when (category) {
-                TargetCategory.PERSON -> 1.70f
-                TargetCategory.CAR -> 1.55f
-                TargetCategory.ANIMAL -> 0.70f
+        fun estimateDistanceMeters(normBoxHeight: Float, category: TargetCategory): Int {
+            val h = normBoxHeight.coerceIn(0.015f, 0.95f)
+            val nominalMeters = when (category) {
+                TargetCategory.PERSON -> 1.75f / h
+                TargetCategory.CAR -> 1.65f / h
+                TargetCategory.ANIMAL -> 0.85f / h
             }
-            val safeNorm = boxHeightNorm.coerceIn(0.015f, 0.95f)
-            val dist = (realHeightM * 1.05f) / safeNorm
-            return dist.toInt().coerceIn(2, 120)
+            return nominalMeters.roundToInt().coerceIn(2, 90)
+        }
+
+        fun applyNms(boxes: List<DetectionBox>, iouThreshold: Float): List<DetectionBox> {
+            if (boxes.size <= 1) return boxes
+            val sorted = boxes.sortedByDescending { it.confidence }
+            val kept = ArrayList<DetectionBox>(sorted.size)
+            for (cand in sorted) {
+                val suppressed = kept.any { prev ->
+                    prev.category == cand.category && iou(prev, cand) > iouThreshold
+                }
+                if (!suppressed) kept.add(cand)
+            }
+            return kept
+        }
+
+        private fun iou(a: DetectionBox, b: DetectionBox): Float {
+            val ix0 = max(a.x0, b.x0)
+            val iy0 = max(a.y0, b.y0)
+            val ix1 = min(a.x1, b.x1)
+            val iy1 = min(a.y1, b.y1)
+            if (ix1 <= ix0 || iy1 <= iy0) return 0f
+            val inter = (ix1 - ix0) * (iy1 - iy0)
+            val areaA = (a.x1 - a.x0) * (a.y1 - a.y0)
+            val areaB = (b.x1 - b.x0) * (b.y1 - b.y0)
+            val union = (areaA + areaB - inter).coerceAtLeast(1e-6f)
+            return inter / union
         }
     }
 
@@ -54,7 +83,6 @@ class ObjectDetectorEngine(private val context: Context) {
     val rgbInputBuffer: ByteBuffer = ByteBuffer.allocateDirect(INPUT_SIZE * INPUT_SIZE * 3).apply {
         order(ByteOrder.nativeOrder())
     }
-
     private val workerRgbBuffer: ByteBuffer = ByteBuffer.allocateDirect(INPUT_SIZE * INPUT_SIZE * 3).apply {
         order(ByteOrder.nativeOrder())
     }
@@ -71,7 +99,9 @@ class ObjectDetectorEngine(private val context: Context) {
         }
         if (requested != AcceleratorMode.AUTO) {
             val chosen = init(requested)
-            return Pair(chosen, "Manual: ${chosen.label}")
+            val ms = runWarmupBenchmark()
+            val label = if (ms > 0f) "Manual: ${chosen.label} (${ms.toInt()}ms)" else "Manual: ${chosen.label}"
+            return Pair(chosen, label)
         }
 
         val candidates = listOf(AcceleratorMode.CPU, AcceleratorMode.NNAPI, AcceleratorMode.GPU)
@@ -106,12 +136,16 @@ class ObjectDetectorEngine(private val context: Context) {
                 put(2, scores)
                 put(3, numDetections)
             }
-            // Warmup pass
             interp.runForMultipleInputsOutputs(inputs, outputs)
-            workerRgbBuffer.rewind()
-            val t0 = SystemClock.elapsedRealtimeNanos()
-            interp.runForMultipleInputsOutputs(inputs, outputs)
-            (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
+            if (numDetections[0].isNaN()) return -1f
+            var totalMs = 0f
+            repeat(2) {
+                workerRgbBuffer.rewind()
+                val t0 = SystemClock.elapsedRealtimeNanos()
+                interp.runForMultipleInputsOutputs(inputs, outputs)
+                totalMs += (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
+            }
+            totalMs / 2f
         } catch (_: Throwable) {
             -1f
         }
@@ -132,8 +166,8 @@ class ObjectDetectorEngine(private val context: Context) {
             setNumThreads(4)
             setUseXNNPACK(true)
         }
-
         var chosen = AcceleratorMode.CPU
+
         try {
             when (requestedBackend) {
                 AcceleratorMode.GPU -> {
@@ -183,10 +217,10 @@ class ObjectDetectorEngine(private val context: Context) {
         cropX1: Float,
         cropY1: Float,
         roiId: Int,
-        profile: SensitivityProfile
+        profile: SensitivityProfile,
+        targetRoi: RoiConfig? = null
     ): Pair<List<DetectionBox>, Float> {
         val interp = interpreter ?: return Pair(emptyList(), 0f)
-
         workerRgbBuffer.rewind()
         val inputs = arrayOf<Any>(workerRgbBuffer)
         val outputs = HashMap<Int, Any>(4).apply {
@@ -207,17 +241,19 @@ class ObjectDetectorEngine(private val context: Context) {
         val count = numDetections[0].toInt().coerceIn(0, NUM_DETECTIONS)
         val cropW = (cropX1 - cropX0).coerceAtLeast(0.05f)
         val cropH = (cropY1 - cropY0).coerceAtLeast(0.05f)
+        val confCutoff = targetRoi?.effectiveConfidence(profile) ?: profile.confidenceThreshold
+        val minBoxNorm = profile.minBoxSizePct / 100f
+        val maxBoxNorm = profile.maxBoxSizePct / 100f
         val results = ArrayList<DetectionBox>(count)
 
         for (i in 0 until count) {
             val score = scores[0][i]
-            if (score < profile.confidenceThreshold) continue
-
+            if (score.isNaN() || score < confCutoff) continue
             val classIdx = classes[0][i].toInt() + 1
             val rawLabel = labels.getOrNull(classIdx) ?: continue
             val category = mapLabelToCategory(rawLabel) ?: continue
 
-            val allowed = when (category) {
+            val allowed = targetRoi?.allowsCategory(category, profile) ?: when (category) {
                 TargetCategory.PERSON -> profile.detectPerson
                 TargetCategory.CAR -> profile.detectCar
                 TargetCategory.ANIMAL -> profile.detectAnimal
@@ -234,9 +270,13 @@ class ObjectDetectorEngine(private val context: Context) {
             val fy0 = (cropY0 + ly0 * cropH).coerceIn(0f, 1f)
             val fx1 = (cropX0 + lx1 * cropW).coerceIn(0f, 1f)
             val fy1 = (cropY0 + ly1 * cropH).coerceIn(0f, 1f)
-            if (fx1 <= fx0 || fy1 <= fy0) continue
+            val bw = fx1 - fx0
+            val bh = fy1 - fy0
+            if (bw <= 0.008f || bh <= 0.008f) continue
+            val maxDim = max(bw, bh)
+            if (maxDim < minBoxNorm || maxDim > maxBoxNorm) continue
 
-            val estMeters = estimateDistanceMeters(fy1 - fy0, category)
+            val estMeters = estimateDistanceMeters(bh, category)
             results.add(
                 DetectionBox(
                     category = category,
@@ -251,7 +291,7 @@ class ObjectDetectorEngine(private val context: Context) {
                 )
             )
         }
-        return Pair(results, elapsedMs)
+        return Pair(applyNms(results, profile.nmsIouThreshold), elapsedMs)
     }
 
     private fun loadModelFile(): MappedByteBuffer? {

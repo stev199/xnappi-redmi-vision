@@ -1,50 +1,74 @@
 package com.xnappi.vision.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import com.xnappi.vision.model.AcceleratorMode
+import com.xnappi.vision.model.AnalysisResolution
 import com.xnappi.vision.model.DetectionEvent
 import com.xnappi.vision.model.HeatmapPalette
 import com.xnappi.vision.model.PushSettings
 import com.xnappi.vision.model.RoiConfig
 import com.xnappi.vision.model.SensitivityProfile
 import com.xnappi.vision.model.TargetCategory
+import com.xnappi.vision.model.TripwireDirection
 import com.xnappi.vision.model.TripwireLine
 import org.json.JSONArray
 import org.json.JSONObject
 
 class ProfileStore(context: Context) {
 
-    private val prefs = context.getSharedPreferences("xnappi_prefs", Context.MODE_PRIVATE)
+    private val prefs: SharedPreferences =
+        context.getSharedPreferences("xnappi_prefs_v1", Context.MODE_PRIVATE)
 
     companion object {
-        private const val KEY_ROIS = "rois_json_v2"
+        private const val KEY_ROIS = "rois_json"
         private const val KEY_TRIPWIRE = "tripwire_json"
+        private const val KEY_HEATMAP_ENABLED = "heatmap_enabled"
+        private const val KEY_HEATMAP_PALETTE = "heatmap_palette"
+        private const val KEY_HEATMAP_ALPHA = "heatmap_alpha"
         private const val KEY_CAMERA_PROFILE = "camera_profile_json"
         private const val KEY_VIDEO_PROFILE = "video_profile_json"
         private const val KEY_ACCEL_MODE = "accel_mode"
         private const val KEY_PUSH_SETTINGS = "push_settings_json"
         private const val KEY_EVENTS = "events_json"
-        private const val KEY_HEATMAP_ENABLED = "heatmap_enabled"
-        private const val KEY_HEATMAP_PALETTE = "heatmap_palette"
-        private const val KEY_HEATMAP_ALPHA = "heatmap_alpha"
-
-        fun defaultRois(): List<RoiConfig> = listOf(
-            RoiConfig(
-                id = 1,
-                name = "Zone A · Full 50m",
-                x0 = 0.06f,
-                y0 = 0.16f,
-                x1 = 0.94f,
-                y1 = 0.84f,
-                enabled = true,
-                isMask = false,
-                colorHex = 0xFF38BDF8
-            )
-        )
     }
 
     fun loadRois(): List<RoiConfig> {
-        val raw = prefs.getString(KEY_ROIS, null) ?: return defaultRois()
+        val raw = prefs.getString(KEY_ROIS, null)
+        if (raw.isNullOrBlank()) {
+            return listOf(
+                RoiConfig(
+                    id = 1,
+                    name = "50m Entry Gate",
+                    x0 = 0.08f,
+                    y0 = 0.34f,
+                    x1 = 0.56f,
+                    y1 = 0.78f,
+                    enabled = true,
+                    isMask = false,
+                    colorHex = 0xFF38BDF8,
+                    sensitivity = 78,
+                    minAreaPct = 0.20f,
+                    confidenceThreshold = 0.28f,
+                    paceFps = 15
+                ),
+                RoiConfig(
+                    id = 2,
+                    name = "Driveway 50m",
+                    x0 = 0.58f,
+                    y0 = 0.38f,
+                    x1 = 0.94f,
+                    y1 = 0.80f,
+                    enabled = true,
+                    isMask = false,
+                    colorHex = 0xFFF59E0B,
+                    sensitivity = 72,
+                    minAreaPct = 0.24f,
+                    confidenceThreshold = 0.30f,
+                    paceFps = 12
+                )
+            )
+        }
         return try {
             val arr = JSONArray(raw)
             val list = ArrayList<RoiConfig>(arr.length())
@@ -60,13 +84,23 @@ class ProfileStore(context: Context) {
                         y1 = o.getDouble("y1").toFloat(),
                         enabled = o.optBoolean("enabled", true),
                         isMask = o.optBoolean("isMask", false),
-                        colorHex = o.optLong("colorHex", 0xFF38BDF8)
-                    )
+                        colorHex = o.optLong("colorHex", 0xFF38BDF8),
+                        useGlobalConfig = o.optBoolean("useGlobalConfig", false),
+                        sensitivity = o.optInt("sensitivity", 76),
+                        minAreaPct = o.optDouble("minAreaPct", 0.22).toFloat(),
+                        confidenceThreshold = o.optDouble("confidenceThreshold", 0.30).toFloat(),
+                        paceFps = o.optInt("paceFps", 15),
+                        detectPerson = o.optBoolean("detectPerson", true),
+                        detectCar = o.optBoolean("detectCar", true),
+                        detectAnimal = o.optBoolean("detectAnimal", true),
+                        dwellSeconds = o.optInt("dwellSeconds", 0),
+                        cooldownSec = o.optInt("cooldownSec", 6)
+                    ).normalized()
                 )
             }
-            list.ifEmpty { defaultRois() }
+            list
         } catch (_: Throwable) {
-            defaultRois()
+            emptyList()
         }
     }
 
@@ -83,6 +117,16 @@ class ProfileStore(context: Context) {
                 put("enabled", r.enabled)
                 put("isMask", r.isMask)
                 put("colorHex", r.colorHex)
+                put("useGlobalConfig", r.useGlobalConfig)
+                put("sensitivity", r.sensitivity)
+                put("minAreaPct", r.minAreaPct.toDouble())
+                put("confidenceThreshold", r.confidenceThreshold.toDouble())
+                put("paceFps", r.paceFps)
+                put("detectPerson", r.detectPerson)
+                put("detectCar", r.detectCar)
+                put("detectAnimal", r.detectAnimal)
+                put("dwellSeconds", r.dwellSeconds)
+                put("cooldownSec", r.cooldownSec)
             })
         }
         prefs.edit().putString(KEY_ROIS, arr.toString()).apply()
@@ -92,13 +136,20 @@ class ProfileStore(context: Context) {
         val raw = prefs.getString(KEY_TRIPWIRE, null) ?: return TripwireLine()
         return try {
             val o = JSONObject(raw)
+            val dirStr = o.optString("direction", TripwireDirection.ANY.name)
+            val dir = try {
+                TripwireDirection.valueOf(dirStr)
+            } catch (_: Throwable) {
+                TripwireDirection.ANY
+            }
             TripwireLine(
                 enabled = o.optBoolean("enabled", false),
                 x0 = o.optDouble("x0", 0.18).toFloat(),
                 y0 = o.optDouble("y0", 0.62).toFloat(),
                 x1 = o.optDouble("x1", 0.82).toFloat(),
                 y1 = o.optDouble("y1", 0.62).toFloat(),
-                crossingCount = o.optInt("crossingCount", 0)
+                crossingCount = o.optInt("crossingCount", 0),
+                direction = dir
             )
         } catch (_: Throwable) {
             TripwireLine()
@@ -113,6 +164,7 @@ class ProfileStore(context: Context) {
             put("x1", t.x1.toDouble())
             put("y1", t.y1.toDouble())
             put("crossingCount", t.crossingCount)
+            put("direction", t.direction.name)
         }
         prefs.edit().putString(KEY_TRIPWIRE, o.toString()).apply()
     }
@@ -130,13 +182,11 @@ class ProfileStore(context: Context) {
     }
 
     fun saveHeatmapPalette(p: HeatmapPalette) = prefs.edit().putString(KEY_HEATMAP_PALETTE, p.name).apply()
-
     fun loadHeatmapAlpha(): Float = prefs.getFloat(KEY_HEATMAP_ALPHA, 0.72f).coerceIn(0.15f, 1.0f)
     fun saveHeatmapAlpha(a: Float) = prefs.edit().putFloat(KEY_HEATMAP_ALPHA, a).apply()
 
     fun loadCameraProfile(): SensitivityProfile = loadProfile(KEY_CAMERA_PROFILE)
     fun saveCameraProfile(profile: SensitivityProfile) = saveProfile(KEY_CAMERA_PROFILE, profile)
-
     fun loadVideoProfile(): SensitivityProfile = loadProfile(KEY_VIDEO_PROFILE)
     fun saveVideoProfile(profile: SensitivityProfile) = saveProfile(KEY_VIDEO_PROFILE, profile)
 
@@ -144,10 +194,16 @@ class ProfileStore(context: Context) {
         val raw = prefs.getString(key, null) ?: return SensitivityProfile()
         return try {
             val o = JSONObject(raw)
+            val resName = o.optString("analysisResolution", AnalysisResolution.SD_480P.name)
+            val res = try {
+                AnalysisResolution.valueOf(resName)
+            } catch (_: Throwable) {
+                AnalysisResolution.SD_480P
+            }
             SensitivityProfile(
                 sensitivity = o.optInt("sensitivity", 76).coerceIn(1, 100),
                 minAreaPct = o.optDouble("minAreaPct", 0.22).toFloat(),
-                confidenceThreshold = o.optDouble("confidenceThreshold", 0.32).toFloat(),
+                confidenceThreshold = o.optDouble("confidenceThreshold", 0.30).toFloat(),
                 strideStep = o.optInt("strideStep", 2).coerceIn(1, 5),
                 detectPerson = o.optBoolean("detectPerson", true),
                 detectCar = o.optBoolean("detectCar", true),
@@ -155,6 +211,16 @@ class ProfileStore(context: Context) {
                 nightBoostGain = o.optDouble("nightBoostGain", 1.0).toFloat(),
                 autoNightBoost = o.optBoolean("autoNightBoost", true),
                 dwellSeconds = o.optInt("dwellSeconds", 0).coerceIn(0, 15),
+                cameraTargetFps = o.optInt("cameraTargetFps", 30).coerceIn(15, 60),
+                processingTargetFps = o.optInt("processingTargetFps", 15).coerceIn(1, 30),
+                analysisResolution = res,
+                useFrontCamera = o.optBoolean("useFrontCamera", false),
+                exposureEv = o.optInt("exposureEv", 0).coerceIn(-4, 4),
+                enableDualScaleScan = o.optBoolean("enableDualScaleScan", true),
+                nmsIouThreshold = o.optDouble("nmsIouThreshold", 0.45).toFloat().coerceIn(0.20f, 0.80f),
+                minBoxSizePct = o.optDouble("minBoxSizePct", 1.2).toFloat().coerceIn(0.4f, 15.0f),
+                maxBoxSizePct = o.optDouble("maxBoxSizePct", 94.0).toFloat().coerceIn(30.0f, 100.0f),
+                detectionHoldMs = o.optInt("detectionHoldMs", 1800).coerceIn(500, 5000),
                 calibratedFrom = o.optString("calibratedFrom", "Default")
             )
         } catch (_: Throwable) {
@@ -174,6 +240,16 @@ class ProfileStore(context: Context) {
             put("nightBoostGain", p.nightBoostGain.toDouble())
             put("autoNightBoost", p.autoNightBoost)
             put("dwellSeconds", p.dwellSeconds)
+            put("cameraTargetFps", p.cameraTargetFps)
+            put("processingTargetFps", p.processingTargetFps)
+            put("analysisResolution", p.analysisResolution.name)
+            put("useFrontCamera", p.useFrontCamera)
+            put("exposureEv", p.exposureEv)
+            put("enableDualScaleScan", p.enableDualScaleScan)
+            put("nmsIouThreshold", p.nmsIouThreshold.toDouble())
+            put("minBoxSizePct", p.minBoxSizePct.toDouble())
+            put("maxBoxSizePct", p.maxBoxSizePct.toDouble())
+            put("detectionHoldMs", p.detectionHoldMs)
             put("calibratedFrom", p.calibratedFrom)
         }
         prefs.edit().putString(key, o.toString()).apply()
@@ -204,7 +280,11 @@ class ProfileStore(context: Context) {
                 saveVideoClips = o.optBoolean("saveVideoClips", true),
                 clipDurationSec = o.optInt("clipDurationSec", 10).coerceIn(4, 60),
                 cooldownSec = o.optInt("cooldownSec", 6).coerceIn(2, 60),
-                playSirenOnDetect = o.optBoolean("playSirenOnDetect", false)
+                playSirenOnDetect = o.optBoolean("playSirenOnDetect", false),
+                jpegQuality = o.optInt("jpegQuality", 85).coerceIn(55, 100),
+                quietHoursEnabled = o.optBoolean("quietHoursEnabled", false),
+                quietStartHour = o.optInt("quietStartHour", 23).coerceIn(0, 23),
+                quietEndHour = o.optInt("quietEndHour", 7).coerceIn(0, 23)
             )
         } catch (_: Throwable) {
             PushSettings()
@@ -221,6 +301,10 @@ class ProfileStore(context: Context) {
             put("clipDurationSec", s.clipDurationSec)
             put("cooldownSec", s.cooldownSec)
             put("playSirenOnDetect", s.playSirenOnDetect)
+            put("jpegQuality", s.jpegQuality)
+            put("quietHoursEnabled", s.quietHoursEnabled)
+            put("quietStartHour", s.quietStartHour)
+            put("quietEndHour", s.quietEndHour)
         }
         prefs.edit().putString(KEY_PUSH_SETTINGS, o.toString()).apply()
     }

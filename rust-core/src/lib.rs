@@ -2,9 +2,11 @@ use jni::objects::{JByteBuffer, JClass, JFloatArray, JIntArray, JString};
 use jni::sys::{jfloat, jint, jlong};
 use jni::JNIEnv;
 use std::slice;
+use std::time::Instant;
 
 pub const HEATMAP_W: usize = 48;
 pub const HEATMAP_H: usize = 32;
+pub const ROI_FLOAT_STRIDE: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RoiRect {
@@ -15,6 +17,9 @@ pub struct RoiRect {
     pub y1: f32,
     pub enabled: bool,
     pub is_mask: bool,
+    pub sensitivity: i32,
+    pub min_area_pct: f32,
+    pub scan_active: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -28,6 +33,7 @@ pub struct MotionAnalysisResult {
     pub crop_y1: f32,
     pub active_pixel_ratio: f32,
     pub avg_luma: f32,
+    pub stage1_ms: f32,
     pub per_roi_energy: Vec<f32>,
 }
 
@@ -90,7 +96,7 @@ impl MotionRoiEngine {
 
     pub fn parse_rois(flat: &[f32]) -> Vec<RoiRect> {
         let mut out = Vec::new();
-        for chunk in flat.chunks_exact(7) {
+        for chunk in flat.chunks_exact(ROI_FLOAT_STRIDE) {
             let x0 = chunk[1].clamp(0.0, 1.0);
             let y0 = chunk[2].clamp(0.0, 1.0);
             let x1 = chunk[3].clamp(0.0, 1.0);
@@ -104,15 +110,17 @@ impl MotionRoiEngine {
                     y1,
                     enabled: chunk[5] > 0.5,
                     is_mask: chunk[6] > 0.5,
+                    sensitivity: (chunk[7].round() as i32).clamp(1, 100),
+                    min_area_pct: chunk[8].clamp(0.05, 5.0),
+                    scan_active: chunk[9] > 0.5,
                 });
             }
         }
         out
     }
 
-    /// Operates in upright display space (HEATMAP_W x HEATMAP_H or finer sub-grid) by sampling
-    /// the raw Y-plane through `display_to_source_norm`, producing zero-rotation-bug ROIs,
-    /// a silky 30 FPS motion heatmap, and upright 50m crops.
+    /// Operates in upright display space by sampling raw Y-plane through `display_to_source_norm`.
+    /// Evaluates each ROI with its OWN individual `sensitivity`, `min_area_pct`, and `scan_active` pace!
     pub fn analyze_y_plane_display_aligned(
         &mut self,
         y_bytes: &[u8],
@@ -121,10 +129,11 @@ impl MotionRoiEngine {
         row_stride: usize,
         rotation_deg: i32,
         rois: &[RoiRect],
-        sensitivity: i32,
-        min_area_pct: f32,
+        global_sensitivity: i32,
+        global_min_area_pct: f32,
         stride_step: usize,
     ) -> MotionAnalysisResult {
+        let t0 = Instant::now();
         if src_w < 16
             || src_h < 16
             || row_stride < src_w
@@ -140,11 +149,11 @@ impl MotionRoiEngine {
                 crop_y1: 1.0,
                 active_pixel_ratio: 0.0,
                 avg_luma: 128.0,
+                stage1_ms: t0.elapsed().as_secs_f32() * 1000.0,
                 per_roi_energy: vec![0.0; rois.len()],
             };
         }
 
-        // Fixed upright analysis grid: fast (<0.2ms on Kryo 470!) and 2x finer than heatmap
         let mult = match stride_step.clamp(1, 5) {
             1 => 3,
             2 | 3 => 2,
@@ -177,18 +186,9 @@ impl MotionRoiEngine {
                 crop_y1: 1.0,
                 active_pixel_ratio: 0.0,
                 avg_luma: 128.0,
+                stage1_ms: t0.elapsed().as_secs_f32() * 1000.0,
                 per_roi_energy: vec![0.0; rois.len()],
             };
-        }
-
-        let delta_thresh = Self::sensitivity_to_luma_threshold(sensitivity);
-        let min_ratio = (min_area_pct / 100.0).clamp(0.0005, 0.45);
-        let alpha = if self.frame_counter < 10 { 0.25 } else { 0.07 };
-        self.frame_counter += 1;
-
-        // Decay existing heatmap trail smoothly
-        for cell in self.heatmap.iter_mut() {
-            *cell *= 0.82;
         }
 
         let masks: Vec<RoiRect> = rois.iter().copied().filter(|r| r.enabled && r.is_mask).collect();
@@ -210,6 +210,9 @@ impl MotionRoiEngine {
                         y1: 1.0,
                         enabled: true,
                         is_mask: false,
+                        sensitivity: global_sensitivity.clamp(1, 100),
+                        min_area_pct: global_min_area_pct.clamp(0.05, 5.0),
+                        scan_active: true,
                     },
                 )]
             } else {
@@ -217,9 +220,23 @@ impl MotionRoiEngine {
             }
         };
 
-        // Pass 1: Update background & full-frame heatmap across grid in <0.25ms
-        let mut active_grid = vec![0u8; gw * gh];
-        let mut diff_grid = vec![0.0f32; gw * gh];
+        // Use most sensitive enabled watch ROI threshold to preserve foreground pixels in bg model + heatmap
+        let base_sens = watch_rois
+            .iter()
+            .map(|(_, r)| r.sensitivity)
+            .max()
+            .unwrap_or(global_sensitivity)
+            .max(global_sensitivity);
+        let heat_thresh = Self::sensitivity_to_luma_threshold(base_sens);
+        let alpha = if self.frame_counter < 10 { 0.25 } else { 0.07 };
+        self.frame_counter += 1;
+
+        for cell in self.heatmap.iter_mut() {
+            *cell *= 0.84;
+        }
+
+        let mut raw_diff_grid = vec![0.0f32; gw * gh];
+        let mut mask_grid = vec![0u8; gw * gh];
         let mut luma_sum = 0.0f32;
 
         for gy in 0..gh {
@@ -236,15 +253,16 @@ impl MotionRoiEngine {
                 let idx = gy * gw + gx;
                 let bg = self.bg_luma[idx];
                 let diff = (cur - bg).abs();
+                raw_diff_grid[idx] = diff;
 
                 let masked = masks
                     .iter()
                     .any(|m| dx >= m.x0 && dx <= m.x1 && dy >= m.y0 && dy <= m.y1);
-
-                if !masked && diff > delta_thresh {
-                    active_grid[idx] = 1;
-                    diff_grid[idx] = diff - delta_thresh;
-                    let inst_heat = ((diff - delta_thresh * 0.5) / 70.0).clamp(0.0, 1.0);
+                if masked {
+                    mask_grid[idx] = 1;
+                    self.bg_luma[idx] = bg + (cur - bg) * alpha;
+                } else if diff > heat_thresh {
+                    let inst_heat = ((diff - heat_thresh * 0.45) / 68.0).clamp(0.0, 1.0);
                     let hx = (gx / mult).min(HEATMAP_W - 1);
                     let h_idx = hy * HEATMAP_W + hx;
                     if inst_heat > self.heatmap[h_idx] {
@@ -259,7 +277,6 @@ impl MotionRoiEngine {
 
         let avg_luma = luma_sum / (gw * gh) as f32;
 
-        // Pass 2: Evaluate each watch ROI
         let mut per_roi_energy = vec![0.0f32; rois.len()];
         let mut best_roi_id = -1;
         let mut best_score = 0.0f32;
@@ -274,6 +291,17 @@ impl MotionRoiEngine {
         };
 
         for (orig_idx, roi) in watch_rois {
+            if !roi.scan_active {
+                if orig_idx < per_roi_energy.len() {
+                    // Sentinel -1.0 tells Kotlin this ROI skipped this frame due to its pace setting
+                    per_roi_energy[orig_idx] = -1.0;
+                }
+                continue;
+            }
+
+            let roi_thresh = Self::sensitivity_to_luma_threshold(roi.sensitivity);
+            let roi_min_ratio = (roi.min_area_pct / 100.0).clamp(0.0005, 0.45);
+
             let gx0 = ((roi.x0 * gw as f32).floor() as usize).min(gw - 1);
             let gy0 = ((roi.y0 * gh as f32).floor() as usize).min(gh - 1);
             let gx1 = ((roi.x1 * gw as f32).ceil() as usize).clamp(gx0 + 1, gw);
@@ -291,13 +319,17 @@ impl MotionRoiEngine {
                 let row_off = gy * gw;
                 for gx in gx0..gx1 {
                     total_samples += 1;
-                    if active_grid[row_off + gx] == 1 {
-                        active_samples += 1;
-                        sum_excess += diff_grid[row_off + gx] / 255.0;
-                        if gx < min_gx { min_gx = gx; }
-                        if gy < min_gy { min_gy = gy; }
-                        if gx > max_gx { max_gx = gx; }
-                        if gy > max_gy { max_gy = gy; }
+                    let idx = row_off + gx;
+                    if mask_grid[idx] == 0 {
+                        let d = raw_diff_grid[idx];
+                        if d > roi_thresh {
+                            active_samples += 1;
+                            sum_excess += (d - roi_thresh) / 255.0;
+                            if gx < min_gx { min_gx = gx; }
+                            if gy < min_gy { min_gy = gy; }
+                            if gx > max_gx { max_gx = gx; }
+                            if gy > max_gy { max_gy = gy; }
+                        }
                     }
                 }
             }
@@ -311,7 +343,7 @@ impl MotionRoiEngine {
                 per_roi_energy[orig_idx] = energy;
             }
 
-            let roi_triggered = active_samples >= 2 && ratio >= min_ratio;
+            let roi_triggered = active_samples >= 2 && ratio >= roi_min_ratio;
             if roi_triggered && (!any_triggered || energy > best_score) {
                 any_triggered = true;
                 best_score = energy;
@@ -342,13 +374,11 @@ impl MotionRoiEngine {
             crop_y1: best_bbox.3,
             active_pixel_ratio: best_ratio,
             avg_luma,
+            stage1_ms: t0.elapsed().as_secs_f32() * 1000.0,
             per_roi_energy,
         }
     }
 
-    /// Computes a smart crop around moving clusters: zooms in tightly (down to 0.24)
-    /// for 50m distant small objects, while expanding up to 1.0 for close objects so
-    /// people/cars are never clipped!
     fn compute_50m_zoom_crop(
         bx0: f32,
         by0: f32,
@@ -400,27 +430,24 @@ impl MotionRoiEngine {
         let len = out_argb.len().min(self.heatmap.len());
         for i in 0..len {
             let v = self.heatmap[i].clamp(0.0, 1.0);
-            if v < 0.05 {
+            if v < 0.04 {
                 out_argb[i] = 0;
                 continue;
             }
-            let alpha = ((v * 205.0).round() as i32).clamp(0, 215);
+            let alpha = ((v * 210.0).round() as i32).clamp(0, 220);
             let (r, g, b) = match palette {
-                // 1: Cyan Radar
                 1 => {
                     let r = (v * 90.0) as i32;
                     let g = (140.0 + v * 115.0) as i32;
                     let b = 255;
                     (r, g, b)
                 }
-                // 2: Crimson Alert
                 2 => {
                     let r = 255;
                     let g = ((1.0 - v) * 90.0) as i32;
                     let b = 36;
                     (r, g, b)
                 }
-                // 0: Thermal Inferno (Blue -> Orange -> Hot Yellow)
                 _ => {
                     if v < 0.45 {
                         let t = v / 0.45;
@@ -476,6 +503,9 @@ impl MotionRoiEngine {
                 y1: 1.0,
                 enabled: true,
                 is_mask: false,
+                sensitivity: 76,
+                min_area_pct: 0.22,
+                scan_active: true,
             }]
         } else {
             active_rois
@@ -712,7 +742,7 @@ fn pack_analysis_result<'local>(
     env: &mut JNIEnv<'local>,
     res: &MotionAnalysisResult,
 ) -> jni::errors::Result<JFloatArray<'local>> {
-    let mut packed = Vec::with_capacity(9 + res.per_roi_energy.len());
+    let mut packed = Vec::with_capacity(10 + res.per_roi_energy.len());
     packed.push(if res.triggered { 1.0 } else { 0.0 });
     packed.push(res.max_motion_score);
     packed.push(res.triggered_roi_id as f32);
@@ -722,6 +752,7 @@ fn pack_analysis_result<'local>(
     packed.push(res.crop_y1);
     packed.push(res.active_pixel_ratio);
     packed.push(res.avg_luma);
+    packed.push(res.stage1_ms);
     packed.extend_from_slice(&res.per_roi_energy);
 
     let out = env.new_float_array(packed.len() as i32)?;
@@ -796,7 +827,7 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     stride_step: jint,
 ) -> JFloatArray<'local> {
     if handle == 0 {
-        return env.new_float_array(9).expect("alloc float array");
+        return env.new_float_array(10).expect("alloc float array");
     }
     let engine = &mut *(handle as *mut MotionRoiEngine);
     let len = env.get_array_length(&roi_flat).unwrap_or(0) as usize;
@@ -807,7 +838,7 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     let rois = MotionRoiEngine::parse_rois(&roi_vec);
 
     let Some(y_slice) = direct_buffer_slice(&env, &y_buffer) else {
-        return env.new_float_array(9).expect("alloc float array");
+        return env.new_float_array(10).expect("alloc float array");
     };
     let res = engine.analyze_y_plane_display_aligned(
         y_slice,
@@ -822,7 +853,7 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     );
     match pack_analysis_result(&mut env, &res) {
         Ok(arr) => arr,
-        Err(_) => env.new_float_array(9).expect("alloc float array"),
+        Err(_) => env.new_float_array(10).expect("alloc float array"),
     }
 }
 
@@ -840,7 +871,7 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     stride_step: jint,
 ) -> JFloatArray<'local> {
     if handle == 0 {
-        return env.new_float_array(9).expect("alloc float array");
+        return env.new_float_array(10).expect("alloc float array");
     }
     let engine = &mut *(handle as *mut MotionRoiEngine);
     let px_len = env.get_array_length(&argb_array).unwrap_or(0) as usize;
@@ -872,7 +903,7 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     );
     match pack_analysis_result(&mut env, &res) {
         Ok(arr) => arr,
-        Err(_) => env.new_float_array(9).expect("alloc float array"),
+        Err(_) => env.new_float_array(10).expect("alloc float array"),
     }
 }
 
@@ -926,7 +957,6 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     ) else {
         return;
     };
-
     extract_yuv420_crop_to_rgb_rotated(
         y_s,
         u_s,
@@ -1142,28 +1172,31 @@ pub extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativeGetAbi
 mod tests {
     use super::*;
 
+    fn mk_roi(id: i32, x0: f32, y0: f32, x1: f32, y1: f32, is_mask: bool, sens: i32, scan_active: bool) -> RoiRect {
+        RoiRect {
+            id,
+            x0,
+            y0,
+            x1,
+            y1,
+            enabled: true,
+            is_mask,
+            sensitivity: sens,
+            min_area_pct: 0.22,
+            scan_active,
+        }
+    }
+
     #[test]
     fn rotation_90_aligns_display_rois_and_heatmap_with_sensor_buffer() {
         let mut engine = MotionRoiEngine::new();
-        // Raw sensor is 160x120 landscape; displayed portrait with rotation=90
         let w = 160usize;
         let h = 120usize;
         let bg = vec![50u8; w * h];
-        // ROI at top-right in portrait display (dx in 0.6..0.95, dy in 0.05..0.35)
-        let rois = vec![RoiRect {
-            id: 3,
-            x0: 0.60,
-            y0: 0.05,
-            x1: 0.95,
-            y1: 0.35,
-            enabled: true,
-            is_mask: false,
-        }];
-
+        let rois = vec![mk_roi(3, 0.60, 0.05, 0.95, 0.35, false, 80, true)];
         let init = engine.analyze_y_plane_display_aligned(&bg, w, h, w, 90, &rois, 80, 0.25, 2);
         assert!(!init.triggered);
 
-        // With rotation=90, display top-right (dx=0.8, dy=0.2) maps to sx=0.2, sy=0.2 (top-left of sensor!)
         let mut moved = bg.clone();
         for sy in 16..34 {
             for sx in 22..42 {
@@ -1174,7 +1207,6 @@ mod tests {
         assert!(res.triggered, "Portrait top-right ROI must trigger from sensor top-left when rotation=90");
         assert_eq!(res.triggered_roi_id, 3);
 
-        // Verify heatmap also glows in top-right quadrant
         let mut hmap = vec![0i32; HEATMAP_W * HEATMAP_H];
         engine.write_heatmap_argb(0, &mut hmap);
         let top_right_lit = (0..HEATMAP_H / 2)
@@ -1190,8 +1222,8 @@ mod tests {
         let h = 120usize;
         let bg = vec![60u8; w * h];
         let rois = vec![
-            RoiRect { id: 1, x0: 0.1, y0: 0.1, x1: 0.9, y1: 0.9, enabled: true, is_mask: false },
-            RoiRect { id: 2, x0: 0.2, y0: 0.2, x1: 0.5, y1: 0.5, enabled: true, is_mask: true },
+            mk_roi(1, 0.1, 0.1, 0.9, 0.9, false, 80, true),
+            mk_roi(2, 0.2, 0.2, 0.5, 0.5, true, 80, true),
         ];
         engine.analyze_y_plane_display_aligned(&bg, w, h, w, 0, &rois, 80, 0.25, 2);
 
@@ -1203,6 +1235,39 @@ mod tests {
         }
         let res = engine.analyze_y_plane_display_aligned(&masked_motion, w, h, w, 0, &rois, 80, 0.25, 2);
         assert!(!res.triggered, "Motion inside ignore mask must be suppressed");
+    }
+
+    #[test]
+    fn per_roi_individual_sensitivity_and_pace_work_independently() {
+        let mut engine = MotionRoiEngine::new();
+        let w = 160usize;
+        let h = 120usize;
+        let bg = vec![80u8; w * h];
+        // ROI 1 (left): low sensitivity (15 => threshold ~47), ROI 2 (right): high sensitivity (90 => threshold ~11)
+        let rois = vec![
+            mk_roi(1, 0.05, 0.2, 0.40, 0.8, false, 15, true),
+            mk_roi(2, 0.55, 0.2, 0.95, 0.8, false, 90, true),
+        ];
+        engine.analyze_y_plane_display_aligned(&bg, w, h, w, 0, &rois, 50, 0.20, 2);
+
+        // Apply subtle +22 luma shift inside BOTH ROIs -> only ROI 2 (high sens) should trigger!
+        let mut subtle = bg.clone();
+        for y in 40..75 {
+            for x in 20..50 { subtle[y * w + x] = 102; }
+            for x in 100..135 { subtle[y * w + x] = 102; }
+        }
+        let res = engine.analyze_y_plane_display_aligned(&subtle, w, h, w, 0, &rois, 50, 0.20, 2);
+        assert!(res.triggered);
+        assert_eq!(res.triggered_roi_id, 2);
+
+        // Now mark ROI 2 scan_active = false (pace skipped this tick) -> should NOT trigger and report -1.0 energy!
+        let rois_paused = vec![
+            mk_roi(1, 0.05, 0.2, 0.40, 0.8, false, 15, true),
+            mk_roi(2, 0.55, 0.2, 0.95, 0.8, false, 90, false),
+        ];
+        let res2 = engine.analyze_y_plane_display_aligned(&subtle, w, h, w, 0, &rois_paused, 50, 0.20, 2);
+        assert!(!res2.triggered);
+        assert!(res2.per_roi_energy[1] < 0.0, "Skipped pace ROI must report -1.0 sentinel");
     }
 
     #[test]

@@ -3,11 +3,13 @@ package com.xnappi.vision.nativecore
 import com.xnappi.vision.model.AutoCalibResult
 import com.xnappi.vision.model.MotionAnalysis
 import com.xnappi.vision.model.RoiConfig
+import com.xnappi.vision.model.SensitivityProfile
 import java.nio.ByteBuffer
 
 object NativeCore {
     const val HEATMAP_W = 48
     const val HEATMAP_H = 32
+    const val ROI_FLOAT_STRIDE = 10
 
     init {
         System.loadLibrary("xnappi_core")
@@ -118,10 +120,17 @@ object NativeCore {
 
     external fun nativeGetAbiInfo(): String
 
-    fun flattenRois(rois: List<RoiConfig>): FloatArray {
-        val flat = FloatArray(rois.size * 7)
+    fun flattenRois(
+        rois: List<RoiConfig>,
+        globalProfile: SensitivityProfile = SensitivityProfile(),
+        scanActiveFlags: BooleanArray? = null
+    ): FloatArray {
+        val flat = FloatArray(rois.size * ROI_FLOAT_STRIDE)
         rois.forEachIndexed { idx, roi ->
-            val base = idx * 7
+            val base = idx * ROI_FLOAT_STRIDE
+            val effSens = roi.effectiveSensitivity(globalProfile)
+            val effArea = roi.effectiveMinAreaPct(globalProfile)
+            val activeThisTick = scanActiveFlags?.getOrNull(idx) ?: true
             flat[base] = roi.id.toFloat()
             flat[base + 1] = roi.x0
             flat[base + 2] = roi.y0
@@ -129,16 +138,19 @@ object NativeCore {
             flat[base + 4] = roi.y1
             flat[base + 5] = if (roi.enabled) 1f else 0f
             flat[base + 6] = if (roi.isMask) 1f else 0f
+            flat[base + 7] = effSens.toFloat()
+            flat[base + 8] = effArea
+            flat[base + 9] = if (activeThisTick) 1f else 0f
         }
         return flat
     }
 
     fun parseMotionAnalysis(raw: FloatArray, roiCount: Int): MotionAnalysis {
-        if (raw.size < 9) {
-            return MotionAnalysis(false, 0f, -1, 0f, 0f, 1f, 1f, 0f, 128f, FloatArray(roiCount))
+        if (raw.size < 10) {
+            return MotionAnalysis(false, 0f, -1, 0f, 0f, 1f, 1f, 0f, 128f, 0f, FloatArray(roiCount))
         }
-        val energies = if (raw.size > 9) {
-            raw.copyOfRange(9, raw.size)
+        val energies = if (raw.size > 10) {
+            raw.copyOfRange(10, raw.size)
         } else {
             FloatArray(roiCount)
         }
@@ -152,6 +164,7 @@ object NativeCore {
             cropY1 = raw[6],
             activePixelRatio = raw[7],
             avgLuma = raw[8],
+            stage1Ms = raw[9],
             perRoiEnergy = energies
         )
     }

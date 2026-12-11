@@ -81,7 +81,7 @@ class MediaCaptureManager(private val context: Context) {
         return annotated
     }
 
-    fun saveSnapshotToGallery(bitmap: Bitmap, tag: String): Uri? {
+    fun saveSnapshotToGallery(bitmap: Bitmap, tag: String, quality: Int = 90): Uri? {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
         val filename = "xnappi_${tag}_$stamp.jpg"
         val values = ContentValues().apply {
@@ -96,7 +96,7 @@ class MediaCaptureManager(private val context: Context) {
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
         return try {
             resolver.openOutputStream(uri)?.use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                bitmap.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(50, 100), out)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 values.clear()
@@ -112,7 +112,7 @@ class MediaCaptureManager(private val context: Context) {
 
     fun bitmapToJpegBytes(bitmap: Bitmap, quality: Int = 82): ByteArray {
         val baos = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+        bitmap.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(50, 100), baos)
         return baos.toByteArray()
     }
 
