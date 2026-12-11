@@ -126,6 +126,14 @@ object NativeCore {
 
     external fun nativeComputeAutoCalibration(handle: Long): FloatArray
 
+    external fun nativeGetBoxMotionEnergy(
+        handle: Long,
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        y1: Float
+    ): Float
+
     external fun nativeGetAbiInfo(): String
 
     fun flattenRois(

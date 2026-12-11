@@ -50,10 +50,31 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Calendar
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+data class CalibTargetObs(
+    val category: TargetCategory,
+    val confidence: Float,
+    val x0: Float,
+    val y0: Float,
+    val x1: Float,
+    val y1: Float,
+    val motionEnergy: Float,
+    val luma: Float,
+    val inferMs: Float
+)
+
+data class FullCalibPlan(
+    val result: AutoCalibResult,
+    val profile: SensitivityProfile,
+    val updatedRois: List<RoiConfig>
+)
 
 data class XnappiUiState(
     val isArmed: Boolean = true,
@@ -81,8 +102,10 @@ data class XnappiUiState(
     val activeCropRect: FloatArray? = null,
     val isCalibrating: Boolean = false,
     val calibrationProgress: Float = 0f,
+    val calibrationStatusNote: String = "",
     val lastCalibResult: AutoCalibResult? = null,
     val showTransferReady: Boolean = false,
+    val showAlignmentGuide: Boolean = false,
     val isRecordingClip: Boolean = false,
     val torchEnabled: Boolean = false,
     val fps: Float = 0f,
@@ -114,10 +137,208 @@ private data class ActiveTrack(
     var cy: Float,
     var firstSeenMs: Long,
     var lastSeenMs: Long,
+    var lastMotionMs: Long,
     val history: MutableList<Pair<Float, Float>>
 )
 
 class XnappiViewModel(application: Application) : AndroidViewModel(application) {
+
+    companion object {
+        private val CALIB_ROI_PALETTE = longArrayOf(0xFF38BDF8, 0xFFF59E0B, 0xFF34D399, 0xFFF472B6, 0xFFA78BFA)
+
+        /**
+         * Pure full-config + spatial place-learning calibration planner (tested on JVM & device).
+         */
+        fun buildFullCalibPlan(
+            rustBase: AutoCalibResult,
+            currentProfile: SensitivityProfile,
+            currentRois: List<RoiConfig>,
+            observations: List<CalibTargetObs>,
+            lumaSamples: List<Float>,
+            inferMsSamples: List<Float>,
+            sourceTag: String
+        ): FullCalibPlan {
+            val avgLuma = if (lumaSamples.isNotEmpty()) lumaSamples.average().toFloat() else 128f
+            val avgInferMs = if (inferMsSamples.isNotEmpty()) inferMsSamples.average().toFloat() else 38f
+
+            val recNightBoost = avgLuma < 62f
+            val recNightGain = if (recNightBoost) {
+                (1.0f + ((62f - avgLuma) / 62f) * 0.9f).coerceIn(1.0f, 1.95f)
+            } else {
+                1.0f
+            }
+
+            val recProcFps = if (avgInferMs > 1f) {
+                (1000f / (avgInferMs * 1.45f)).roundToInt().coerceIn(8, 25)
+            } else {
+                currentProfile.processingTargetFps
+            }
+
+            if (observations.isEmpty()) {
+                val recConf = maxOf(currentProfile.confidenceThreshold, 0.56f)
+                val updatedProfile = currentProfile.copy(
+                    sensitivity = rustBase.recommendedSensitivity,
+                    minAreaPct = rustBase.recommendedMinAreaPct,
+                    confidenceThreshold = recConf,
+                    autoNightBoost = recNightBoost,
+                    nightBoostGain = recNightGain,
+                    motionGateEnabled = true,
+                    processingTargetFps = recProcFps,
+                    calibratedFrom = sourceTag
+                )
+                val result = rustBase.copy(
+                    recommendedConfidence = recConf,
+                    recommendedStrideStep = updatedProfile.strideStep,
+                    recommendedMinBoxPct = updatedProfile.minBoxSizePct,
+                    recommendedMaxBoxPct = updatedProfile.maxBoxSizePct,
+                    recommendedProcFps = recProcFps,
+                    recommendedDualScale = updatedProfile.enableDualScaleScan,
+                    recommendedAutoNightBoost = recNightBoost,
+                    recommendedNightGain = recNightGain,
+                    observedTargetsCount = 0,
+                    learnedZonesCount = 0,
+                    summary = "Noise floor calibrated: S${rustBase.recommendedSensitivity}% · Conf ${(recConf * 100).toInt()}% · $recProcFps FPS"
+                )
+                return FullCalibPlan(result = result, profile = updatedProfile, updatedRois = currentRois)
+            }
+
+            val minConf = observations.minOf { it.confidence }
+            val recConf = (minConf - 0.08f).coerceIn(0.44f, 0.72f)
+
+            val dimsPct = observations.map { max(it.x1 - it.x0, it.y1 - it.y0) * 100f }
+            val minDimPct = dimsPct.minOrNull() ?: 2.0f
+            val maxDimPct = dimsPct.maxOrNull() ?: 40f
+            val avgDimPct = dimsPct.average().toFloat()
+
+            val recMinBoxPct = (minDimPct * 0.65f).coerceIn(0.8f, 4.5f)
+            val recMaxBoxPct = (maxDimPct * 1.45f).coerceIn(45f, 92f)
+            val recStride = when {
+                avgDimPct < 6f -> 1
+                avgDimPct < 18f -> 2
+                else -> 3
+            }
+            val recDualScale = minDimPct < 14f
+
+            // Adjust sensitivity upward slightly if genuine moving targets had gentle motion energy,
+            // while still staying clear of rustBase ambient floor
+            val minTargetEnergy = observations.minOf { it.motionEnergy }
+            val energyFloorSens = when {
+                minTargetEnergy < 0.14f -> 82
+                minTargetEnergy < 0.25f -> 74
+                else -> 64
+            }
+            val recSens = ((rustBase.recommendedSensitivity + energyFloorSens) / 2).coerceIn(25, 94)
+
+            // Cluster observations spatially into distinct places where real people/cars/animals moved
+            data class Cluster(
+                var x0: Float,
+                var y0: Float,
+                var x1: Float,
+                var y1: Float,
+                val cats: MutableSet<TargetCategory>,
+                var count: Int
+            )
+
+            val clusters = mutableListOf<Cluster>()
+            for (o in observations) {
+                val ocx = (o.x0 + o.x1) * 0.5f
+                val ocy = (o.y0 + o.y1) * 0.5f
+                val match = clusters.firstOrNull { c ->
+                    val ccx = (c.x0 + c.x1) * 0.5f
+                    val ccy = (c.y0 + c.y1) * 0.5f
+                    val overlaps = o.x0 <= c.x1 + 0.08f && o.x1 >= c.x0 - 0.08f &&
+                        o.y0 <= c.y1 + 0.08f && o.y1 >= c.y0 - 0.08f
+                    overlaps || hypot(ocx - ccx, ocy - ccy) < 0.20f
+                }
+                if (match != null) {
+                    match.x0 = minOf(match.x0, o.x0)
+                    match.y0 = minOf(match.y0, o.y0)
+                    match.x1 = maxOf(match.x1, o.x1)
+                    match.y1 = maxOf(match.y1, o.y1)
+                    match.cats.add(o.category)
+                    match.count++
+                } else {
+                    clusters.add(
+                        Cluster(
+                            x0 = o.x0,
+                            y0 = o.y0,
+                            x1 = o.x1,
+                            y1 = o.y1,
+                            cats = mutableSetOf(o.category),
+                            count = 1
+                        )
+                    )
+                }
+            }
+
+            val topClusters = clusters.sortedByDescending { it.count }.take(4)
+            val masks = currentRois.filter { it.isMask }
+            val nextStartId = (currentRois.maxOfOrNull { it.id } ?: 0) + 1
+            val learnedZones = topClusters.mapIndexed { idx, cl ->
+                val cid = nextStartId + idx
+                val catLabel = cl.cats.joinToString("+") { it.label }
+                RoiConfig(
+                    id = cid,
+                    name = "Calib $catLabel #${idx + 1}".take(20),
+                    x0 = (cl.x0 - 0.05f).coerceIn(0.02f, 0.90f),
+                    y0 = (cl.y0 - 0.05f).coerceIn(0.02f, 0.90f),
+                    x1 = (cl.x1 + 0.05f).coerceIn(0.08f, 0.98f),
+                    y1 = (cl.y1 + 0.05f).coerceIn(0.08f, 0.98f),
+                    enabled = true,
+                    isMask = false,
+                    colorHex = CALIB_ROI_PALETTE[idx % CALIB_ROI_PALETTE.size],
+                    useGlobalConfig = false,
+                    sensitivity = recSens,
+                    minAreaPct = rustBase.recommendedMinAreaPct,
+                    confidenceThreshold = recConf,
+                    paceFps = recProcFps,
+                    detectPerson = cl.cats.contains(TargetCategory.PERSON),
+                    detectCar = cl.cats.contains(TargetCategory.CAR),
+                    detectAnimal = cl.cats.contains(TargetCategory.ANIMAL),
+                    dwellSeconds = currentProfile.dwellSeconds,
+                    cooldownSec = 6
+                ).normalized()
+            }
+
+            // Replace non-mask legacy watch zones with calibrated place zones while preserving user ignore masks
+            val updatedRois = masks + learnedZones
+
+            val updatedProfile = currentProfile.copy(
+                sensitivity = recSens,
+                minAreaPct = rustBase.recommendedMinAreaPct,
+                confidenceThreshold = recConf,
+                strideStep = recStride,
+                minBoxSizePct = recMinBoxPct,
+                maxBoxSizePct = recMaxBoxPct,
+                enableDualScaleScan = recDualScale,
+                autoNightBoost = recNightBoost,
+                nightBoostGain = recNightGain,
+                motionGateEnabled = true,
+                processingTargetFps = recProcFps,
+                detectPerson = currentProfile.detectPerson || observations.any { it.category == TargetCategory.PERSON },
+                detectCar = currentProfile.detectCar || observations.any { it.category == TargetCategory.CAR },
+                detectAnimal = currentProfile.detectAnimal || observations.any { it.category == TargetCategory.ANIMAL },
+                calibratedFrom = sourceTag
+            )
+
+            val summary = "Learned ${learnedZones.size} place(s) from ${observations.size} target hits · S$recSens% · Conf ${(recConf * 100).toInt()}% · $recProcFps FPS"
+            val result = rustBase.copy(
+                recommendedSensitivity = recSens,
+                recommendedConfidence = recConf,
+                recommendedStrideStep = recStride,
+                recommendedMinBoxPct = recMinBoxPct,
+                recommendedMaxBoxPct = recMaxBoxPct,
+                recommendedProcFps = recProcFps,
+                recommendedDualScale = recDualScale,
+                recommendedAutoNightBoost = recNightBoost,
+                recommendedNightGain = recNightGain,
+                observedTargetsCount = observations.size,
+                learnedZonesCount = learnedZones.size,
+                summary = summary
+            )
+            return FullCalibPlan(result = result, profile = updatedProfile, updatedRois = updatedRois)
+        }
+    }
 
     private val store = ProfileStore(application)
     private val profiler = ChipsetProfiler(application)
@@ -136,7 +357,11 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     private var videoCaptureRef: VideoCapture<Recorder>? = null
 
     private var calibFrameCount = 0
-    private val calibTargetFrames = 24
+    private val calibTargetFrames = 40
+    private val calibTargetObs = Collections.synchronizedList(mutableListOf<CalibTargetObs>())
+    private val calibLumaSamples = Collections.synchronizedList(mutableListOf<Float>())
+    private val calibInferMsSamples = Collections.synchronizedList(mutableListOf<Float>())
+
     private var lastFeedFrameTsNs = 0L
     private var lastProcFrameTsNs = 0L
     private var lastProcTickTsNs = 0L
@@ -159,7 +384,6 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         Thread(r, "XnappiTFLiteWorker").apply { isDaemon = true }
     }
     private val tfliteDispatcher = tfliteExecutor.asCoroutineDispatcher()
-    private val videoBufLock = Any()
     private val snapLock = Any()
 
     private val toneGenerator: ToneGenerator? by lazy {
@@ -171,13 +395,6 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         Bitmap.createBitmap(NativeCore.HEATMAP_W, NativeCore.HEATMAP_H, Bitmap.Config.ARGB_8888)
     }
     private var heatmapRingIdx = 0
-
-    // Triple-buffered video preview buffers (RenderThread + Compose + decoder never race on setPixels)
-    private var videoDispW = 0
-    private var videoDispH = 0
-    private var videoArgbBuf: IntArray = IntArray(0)
-    private var videoBmpRing: Array<Bitmap>? = null
-    private var videoRingIdx = 0
 
     private var latestSnapshotArgb: IntArray? = null
     private var latestSnapW = 0
@@ -324,13 +541,17 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 drawRoiMode = !it.drawRoiMode,
-                statusMessage = if (!it.drawRoiMode) "Drag on preview to draw a new ROI" else null
+                statusMessage = if (!it.drawRoiMode) "Drag anywhere on video to draw a new Watch ROI" else null
             )
         }
     }
 
     fun selectRoi(id: Int?) {
         _uiState.update { it.copy(selectedRoiId = id) }
+    }
+
+    fun dismissAlignmentGuide() {
+        _uiState.update { it.copy(showAlignmentGuide = false) }
     }
 
     fun addRoi(x0: Float, y0: Float, x1: Float, y1: Float, isMask: Boolean = false) {
@@ -348,7 +569,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             enabled = true,
             isMask = isMask,
             colorHex = color,
-            useGlobalConfig = false,
+            useGlobalConfig = true,
             sensitivity = activeProf.sensitivity,
             minAreaPct = activeProf.minAreaPct,
             confidenceThreshold = activeProf.confidenceThreshold,
@@ -399,6 +620,32 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                 detectCar = g.detectCar,
                 detectAnimal = g.detectAnimal,
                 dwellSeconds = g.dwellSeconds
+            )
+        }
+    }
+
+    fun syncGlobalToAllWatchRois() {
+        val g = _uiState.value.activeProfile
+        val updated = _uiState.value.rois.map { r ->
+            if (!r.isMask) {
+                r.copy(
+                    useGlobalConfig = true,
+                    sensitivity = g.sensitivity,
+                    minAreaPct = g.minAreaPct,
+                    confidenceThreshold = g.confidenceThreshold,
+                    paceFps = g.processingTargetFps,
+                    detectPerson = g.detectPerson,
+                    detectCar = g.detectCar,
+                    detectAnimal = g.detectAnimal,
+                    dwellSeconds = g.dwellSeconds
+                ).normalized()
+            } else r
+        }
+        store.saveRois(updated)
+        _uiState.update {
+            it.copy(
+                rois = updated,
+                statusMessage = "Synced Global threshold (${(g.confidenceThreshold * 100).toInt()}%) & rules to all Watch Zones"
             )
         }
     }
@@ -605,6 +852,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                 it.copy(
                     feedSource = FeedSource.VIDEO_TEST,
                     selectedVideoUri = videoUri,
+                    showAlignmentGuide = false,
                     videoPlayback = VideoPlaybackState(
                         isPlaying = true,
                         loopEnabled = videoControls.loopEnabled.get(),
@@ -646,12 +894,16 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         if (nativeHandle == 0L) return
         NativeCore.nativeClearCalibrationSamples(nativeHandle)
         calibFrameCount = 0
+        calibTargetObs.clear()
+        calibLumaSamples.clear()
+        calibInferMsSamples.clear()
         _uiState.update {
             it.copy(
                 isCalibrating = true,
                 calibrationProgress = 0f,
+                calibrationStatusNote = "Analyzing scene noise & learning target places...",
                 showTransferReady = false,
-                statusMessage = "Sampling ambient noise & motion floor..."
+                statusMessage = "Smart Auto-Calibration active — keep people/cars/animals moving in target spot"
             )
         }
     }
@@ -663,7 +915,9 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                 r.copy(
                     useGlobalConfig = false,
                     sensitivity = cal.recommendedSensitivity,
-                    minAreaPct = cal.recommendedMinAreaPct
+                    minAreaPct = cal.recommendedMinAreaPct,
+                    confidenceThreshold = cal.recommendedConfidence,
+                    paceFps = cal.recommendedProcFps
                 ).normalized()
             } else r
         }
@@ -671,21 +925,27 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 rois = updated,
-                statusMessage = "Applied S${cal.recommendedSensitivity}% calibration to all Watch ROIs"
+                statusMessage = "Applied S${cal.recommendedSensitivity}% · Conf ${(cal.recommendedConfidence * 100).toInt()}% to all Watch ROIs"
             )
         }
     }
 
-    fun transferVideoCalibrationToCamera() {
+    fun transferVideoCalibrationToCamera(switchToLiveCamera: Boolean = true) {
         val vp = _uiState.value.videoProfile.copy(calibratedFrom = "Transferred from Video")
         store.saveCameraProfile(vp)
         store.saveRois(_uiState.value.rois)
+        store.saveTripwire(_uiState.value.tripwire)
+        val watchCount = _uiState.value.rois.count { it.enabled && !it.isMask }
         _uiState.update {
             it.copy(
                 cameraProfile = vp,
                 showTransferReady = false,
-                statusMessage = "Transferred sensitivity (${vp.sensitivity}%) & ROIs to Live Camera"
+                showAlignmentGuide = true,
+                statusMessage = "Transferred all configs & $watchCount place ROI(s) to Live Camera — align camera view"
             )
+        }
+        if (switchToLiveCamera && _uiState.value.feedSource != FeedSource.CAMERA) {
+            switchFeedSource(FeedSource.CAMERA)
         }
     }
 
@@ -726,6 +986,30 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun filterBoxesByMotionGate(
+        boxes: List<DetectionBox>,
+        profile: SensitivityProfile,
+        nowMs: Long
+    ): List<DetectionBox> {
+        if (!profile.motionGateEnabled || nativeHandle == 0L) return boxes
+        return boxes.filter { b ->
+            val boxEnergy = NativeCore.nativeGetBoxMotionEnergy(nativeHandle, b.x0, b.y0, b.x1, b.y1)
+            if (boxEnergy >= 0.045f) {
+                true
+            } else {
+                val cx = (b.x0 + b.x1) * 0.5f
+                val cy = (b.y0 + b.y1) * 0.5f
+                synchronized(activeTracks) {
+                    activeTracks.any { tr ->
+                        tr.category == b.category &&
+                            hypot(tr.cx - cx, tr.cy - cy) < 0.16f &&
+                            (nowMs - tr.lastMotionMs <= 1200L)
+                    }
+                }
+            }
+        }
+    }
+
     fun analyzeCameraImage(imageProxy: ImageProxy) {
         if (_uiState.value.feedSource != FeedSource.CAMERA) {
             imageProxy.close()
@@ -744,10 +1028,6 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             updateProcFps(nowNs)
             totalFramesProcessed++
 
-            val rois = state.rois
-            val scanFlags = buildScanActiveFlags(rois, nowNs)
-            val roiFlat = NativeCore.flattenRois(rois, profile, scanFlags)
-
             val yPlane = imageProxy.planes[0]
             val uPlane = imageProxy.planes[1]
             val vPlane = imageProxy.planes[2]
@@ -755,16 +1035,13 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             val h = imageProxy.height
             val rot = imageProxy.imageInfo.rotationDegrees
 
+            val rois = state.rois
+            val scanFlags = buildScanActiveFlags(rois, nowNs)
+            val roiFlat = NativeCore.flattenRois(rois, profile, scanFlags)
+
             val yOff = yPlane.buffer.position()
             val uOff = uPlane.buffer.position()
             val vOff = vPlane.buffer.position()
-
-            if (state.isCalibrating) {
-                NativeCore.nativeAddCalibrationSampleY(
-                    nativeHandle, yPlane.buffer, yOff, w, h, yPlane.rowStride, rot, roiFlat
-                )
-                advanceCalibrationStep(isVideo = false)
-            }
 
             val rawMotion = NativeCore.nativeAnalyzeYPlane(
                 nativeHandle,
@@ -782,8 +1059,39 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             val motion = NativeCore.parseMotionAnalysis(rawMotion, rois.size)
             lastStage1Ms = motion.stage1Ms
             val hmapBmp = if (state.heatmapEnabled && !state.hideAllUi) refreshHeatmapBitmap(state.heatmapPalette) else null
-
             updateStage1Ui(motion, hmapBmp)
+
+            if (state.isCalibrating) {
+                NativeCore.nativeAddCalibrationSampleY(
+                    nativeHandle, yPlane.buffer, yOff, w, h, yPlane.rowStride, rot, roiFlat
+                )
+                calibLumaSamples.add(motion.avgLuma)
+                if (motion.maxMotionScore > 0.03f && calibTargetObs.size < 45 && isAiRunning.compareAndSet(false, true)) {
+                    val useFullProbe = (calibFrameCount % 2 == 0)
+                    val px0 = if (useFullProbe) 0f else motion.cropX0
+                    val py0 = if (useFullProbe) 0f else motion.cropY0
+                    val px1 = if (useFullProbe) 1f else motion.cropX1
+                    val py1 = if (useFullProbe) 1f else motion.cropY1
+                    synchronized(detector.rgbInputBuffer) {
+                        NativeCore.nativeExtractYuvCropToRgb(
+                            yPlane.buffer, yOff, uPlane.buffer, uOff, vPlane.buffer, vOff,
+                            w, h, yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
+                            rot, px0, py0, px1, py1, 1.0f,
+                            detector.rgbInputBuffer, ObjectDetectorEngine.INPUT_SIZE
+                        )
+                        detector.snapshotRgbBufferIntoWorker()
+                    }
+                    viewModelScope.launch(tfliteDispatcher) {
+                        try {
+                            runCalibrationDiscoveryProbe(px0, py0, px1, py1, profile, rois, motion.avgLuma)
+                        } finally {
+                            isAiRunning.set(false)
+                        }
+                    }
+                }
+                advanceCalibrationStep(isVideo = false)
+                return
+            }
 
             if (!state.isArmed || !motion.triggered) {
                 skippedAiFrames++
@@ -797,8 +1105,8 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                 return
             }
 
-            val nightGain = if (profile.autoNightBoost && motion.avgLuma < 75f) {
-                (1.0f + ((75f - motion.avgLuma) / 75f) * 1.15f).coerceIn(1.0f, 2.2f)
+            val nightGain = if (profile.autoNightBoost && motion.avgLuma < 65f) {
+                (1.0f + ((65f - motion.avgLuma) / 65f) * 1.05f).coerceIn(1.0f, 2.0f)
             } else {
                 profile.nightBoostGain
             }
@@ -834,24 +1142,24 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             val triggeredRoiId = motion.triggeredRoiId
-            val targetRoi = rois.firstOrNull { it.id == triggeredRoiId }
             viewModelScope.launch(tfliteDispatcher) {
                 try {
-                    val (boxes, inferMs) = detector.detectFromWorkerBuffer(
-                        cx0, cy0, cx1, cy1, triggeredRoiId, profile, targetRoi
+                    val (roiFilteredBoxes, inferMs) = detector.detectFromWorkerBuffer(
+                        cx0, cy0, cx1, cy1, triggeredRoiId, profile, allRois = rois
                     )
-                    alternateFullFrameScan = profile.enableDualScaleScan && boxes.isEmpty() && !useFullScan
+                    val gatedBoxes = filterBoxesByMotionGate(roiFilteredBoxes, profile, System.currentTimeMillis())
+                    alternateFullFrameScan = profile.enableDualScaleScan && gatedBoxes.isEmpty() && !useFullScan
                     processStage2Results(
-                        boxes = boxes,
+                        boxes = gatedBoxes,
                         inferMs = inferMs,
                         cropRect = floatArrayOf(cx0, cy0, cx1, cy1),
                         profile = profile,
-                        targetRoi = targetRoi,
+                        rois = rois,
                         snapshotArgb = snapshotArgb,
                         snapW = snapW,
                         snapH = snapH,
                         sourceLabel = "Camera",
-                        roiId = triggeredRoiId,
+                        fallbackRoiId = triggeredRoiId,
                         allowVideoClip = true
                     )
                 } finally {
@@ -863,20 +1171,6 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun ensureVideoDispBuffersLocked(srcW: Int, srcH: Int, rot: Int): Pair<Int, Int> {
-        val rawDispW = if (rot == 90 || rot == 270) srcH else srcW
-        val rawDispH = if (rot == 90 || rot == 270) srcW else srcH
-        val targetW = rawDispW.coerceIn(64, 640)
-        val targetH = ((rawDispH.toFloat() / rawDispW.coerceAtLeast(1)) * targetW).toInt().coerceIn(64, 1140)
-        if (targetW != videoDispW || targetH != videoDispH || videoBmpRing == null) {
-            videoDispW = targetW
-            videoDispH = targetH
-            videoArgbBuf = IntArray(targetW * targetH)
-            videoBmpRing = Array(3) { Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888) }
-        }
-        return Pair(targetW, targetH)
-    }
-
     private fun analyzeVideoYuvFrame(frame: VideoDecodedFrame.YuvFrame) {
         if (isCleared.get() || nativeHandle == 0L || !isVideoFrameRunning.compareAndSet(false, true)) {
             return
@@ -884,42 +1178,32 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         try {
             val state = _uiState.value
             if (state.feedSource != FeedSource.VIDEO_TEST) return
-            val profile = state.videoProfile
-            val nowNs = SystemClock.elapsedRealtimeNanos()
-            updateFeedFps(nowNs)
-
             val img = frame.image
-            if (img.planes.size < 3 || img.width < 16 || img.height < 16) return
+            if (img.planes.size < 3) return
             val yPlane = img.planes[0]
             val uPlane = img.planes[1]
             val vPlane = img.planes[2]
-            if (!yPlane.buffer.isDirect || !uPlane.buffer.isDirect || !vPlane.buffer.isDirect) return
+            val w = img.width
+            val h = img.height
+            if (w < 16 || h < 16) return
+            val rot = frame.rotationDeg
+            val outW = if (rot == 90 || rot == 270) h else w
+            val outH = if (rot == 90 || rot == 270) w else h
+
+            val nowNs = SystemClock.elapsedRealtimeNanos()
+            updateFeedFps(nowNs)
+
+            val snapCopy = IntArray(outW * outH)
             val yOff = yPlane.buffer.position()
             val uOff = uPlane.buffer.position()
             val vOff = vPlane.buffer.position()
-            val w = img.width
-            val h = img.height
-            val rot = frame.rotationDeg
+            NativeCore.nativeYuvToArgbRotated(
+                yPlane.buffer, yOff, uPlane.buffer, uOff, vPlane.buffer, vOff,
+                w, h, yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
+                rot, outW, outH, snapCopy
+            )
 
-            val dispBmp: Bitmap
-            val outW: Int
-            val outH: Int
-            val snapCopy: IntArray
-            synchronized(videoBufLock) {
-                val dims = ensureVideoDispBuffersLocked(w, h, rot)
-                outW = dims.first
-                outH = dims.second
-                NativeCore.nativeYuvToArgbRotated(
-                    yPlane.buffer, yOff, uPlane.buffer, uOff, vPlane.buffer, vOff,
-                    w, h, yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
-                    rot, outW, outH, videoArgbBuf
-                )
-                val ring = videoBmpRing!!
-                dispBmp = ring[videoRingIdx % 3]
-                videoRingIdx++
-                dispBmp.setPixels(videoArgbBuf, 0, outW, 0, 0, outW, outH)
-                snapCopy = videoArgbBuf.copyOf()
-            }
+            val dispBmp = frame.renderArgbAndSwapBitmap(snapCopy, outW, outH)
             synchronized(snapLock) {
                 latestSnapshotArgb = snapCopy
                 latestSnapW = outW
@@ -939,6 +1223,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
 
+            val profile = state.videoProfile
             if (!shouldProcessNow(profile, nowNs)) {
                 return
             }
@@ -949,13 +1234,6 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             val scanFlags = buildScanActiveFlags(rois, nowNs)
             val roiFlat = NativeCore.flattenRois(rois, profile, scanFlags)
 
-            if (state.isCalibrating) {
-                NativeCore.nativeAddCalibrationSampleY(
-                    nativeHandle, yPlane.buffer, yOff, w, h, yPlane.rowStride, rot, roiFlat
-                )
-                advanceCalibrationStep(isVideo = true)
-            }
-
             val rawMotion = NativeCore.nativeAnalyzeYPlane(
                 nativeHandle,
                 yPlane.buffer, yOff, w, h, yPlane.rowStride, rot,
@@ -965,6 +1243,38 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             lastStage1Ms = motion.stage1Ms
             val hmapBmp = if (state.heatmapEnabled && !state.hideAllUi) refreshHeatmapBitmap(state.heatmapPalette) else null
             updateStage1Ui(motion, hmapBmp, videoFrame = dispBmp)
+
+            if (state.isCalibrating) {
+                NativeCore.nativeAddCalibrationSampleY(
+                    nativeHandle, yPlane.buffer, yOff, w, h, yPlane.rowStride, rot, roiFlat
+                )
+                calibLumaSamples.add(motion.avgLuma)
+                if (motion.maxMotionScore > 0.03f && calibTargetObs.size < 45 && isAiRunning.compareAndSet(false, true)) {
+                    val useFullProbe = (calibFrameCount % 2 == 0)
+                    val px0 = if (useFullProbe) 0f else motion.cropX0
+                    val py0 = if (useFullProbe) 0f else motion.cropY0
+                    val px1 = if (useFullProbe) 1f else motion.cropX1
+                    val py1 = if (useFullProbe) 1f else motion.cropY1
+                    synchronized(detector.rgbInputBuffer) {
+                        NativeCore.nativeExtractYuvCropToRgb(
+                            yPlane.buffer, yOff, uPlane.buffer, uOff, vPlane.buffer, vOff,
+                            w, h, yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
+                            rot, px0, py0, px1, py1, 1.0f,
+                            detector.rgbInputBuffer, ObjectDetectorEngine.INPUT_SIZE
+                        )
+                        detector.snapshotRgbBufferIntoWorker()
+                    }
+                    viewModelScope.launch(tfliteDispatcher) {
+                        try {
+                            runCalibrationDiscoveryProbe(px0, py0, px1, py1, profile, rois, motion.avgLuma)
+                        } finally {
+                            isAiRunning.set(false)
+                        }
+                    }
+                }
+                advanceCalibrationStep(isVideo = true)
+                return
+            }
 
             if (!state.isArmed || !motion.triggered) {
                 skippedAiFrames++
@@ -978,8 +1288,8 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                 return
             }
 
-            val nightGain = if (profile.autoNightBoost && motion.avgLuma < 75f) {
-                (1.0f + ((75f - motion.avgLuma) / 75f) * 1.15f).coerceIn(1.0f, 2.2f)
+            val nightGain = if (profile.autoNightBoost && motion.avgLuma < 65f) {
+                (1.0f + ((65f - motion.avgLuma) / 65f) * 1.05f).coerceIn(1.0f, 2.0f)
             } else {
                 profile.nightBoostGain
             }
@@ -1001,24 +1311,24 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             val triggeredRoiId = motion.triggeredRoiId
-            val targetRoi = rois.firstOrNull { it.id == triggeredRoiId }
             viewModelScope.launch(tfliteDispatcher) {
                 try {
-                    val (boxes, inferMs) = detector.detectFromWorkerBuffer(
-                        cx0, cy0, cx1, cy1, triggeredRoiId, profile, targetRoi
+                    val (roiFilteredBoxes, inferMs) = detector.detectFromWorkerBuffer(
+                        cx0, cy0, cx1, cy1, triggeredRoiId, profile, allRois = rois
                     )
-                    alternateFullFrameScan = profile.enableDualScaleScan && boxes.isEmpty() && !useFullScan
+                    val gatedBoxes = filterBoxesByMotionGate(roiFilteredBoxes, profile, System.currentTimeMillis())
+                    alternateFullFrameScan = profile.enableDualScaleScan && gatedBoxes.isEmpty() && !useFullScan
                     processStage2Results(
-                        boxes = boxes,
+                        boxes = gatedBoxes,
                         inferMs = inferMs,
                         cropRect = floatArrayOf(cx0, cy0, cx1, cy1),
                         profile = profile,
-                        targetRoi = targetRoi,
+                        rois = rois,
                         snapshotArgb = snapCopy,
                         snapW = outW,
                         snapH = outH,
                         sourceLabel = "Video Test",
-                        roiId = triggeredRoiId,
+                        fallbackRoiId = triggeredRoiId,
                         allowVideoClip = false
                     )
                 } finally {
@@ -1072,13 +1382,6 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             val scanFlags = buildScanActiveFlags(rois, nowNs)
             val roiFlat = NativeCore.flattenRois(rois, profile, scanFlags)
 
-            if (state.isCalibrating) {
-                NativeCore.nativeAddCalibrationSampleArgb(
-                    nativeHandle, snapCopy, frame.width, frame.height, roiFlat
-                )
-                advanceCalibrationStep(isVideo = true)
-            }
-
             val rawMotion = NativeCore.nativeAnalyzeArgb(
                 nativeHandle,
                 snapCopy,
@@ -1094,6 +1397,37 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             val hmapBmp = if (state.heatmapEnabled && !state.hideAllUi) refreshHeatmapBitmap(state.heatmapPalette) else null
             updateStage1Ui(motion, hmapBmp, videoFrame = frame.previewBitmap)
 
+            if (state.isCalibrating) {
+                NativeCore.nativeAddCalibrationSampleArgb(
+                    nativeHandle, snapCopy, frame.width, frame.height, roiFlat
+                )
+                calibLumaSamples.add(motion.avgLuma)
+                if (motion.maxMotionScore > 0.03f && calibTargetObs.size < 45 && isAiRunning.compareAndSet(false, true)) {
+                    val useFullProbe = (calibFrameCount % 2 == 0)
+                    val px0 = if (useFullProbe) 0f else motion.cropX0
+                    val py0 = if (useFullProbe) 0f else motion.cropY0
+                    val px1 = if (useFullProbe) 1f else motion.cropX1
+                    val py1 = if (useFullProbe) 1f else motion.cropY1
+                    synchronized(detector.rgbInputBuffer) {
+                        NativeCore.nativeExtractArgbCropToRgb(
+                            snapCopy, frame.width, frame.height,
+                            px0, py0, px1, py1, 1.0f,
+                            detector.rgbInputBuffer, ObjectDetectorEngine.INPUT_SIZE
+                        )
+                        detector.snapshotRgbBufferIntoWorker()
+                    }
+                    viewModelScope.launch(tfliteDispatcher) {
+                        try {
+                            runCalibrationDiscoveryProbe(px0, py0, px1, py1, profile, rois, motion.avgLuma)
+                        } finally {
+                            isAiRunning.set(false)
+                        }
+                    }
+                }
+                advanceCalibrationStep(isVideo = true)
+                return
+            }
+
             if (!state.isArmed || !motion.triggered) {
                 skippedAiFrames++
                 if (motion.maxMotionScore < 0.04f && !isAiRunning.get()) {
@@ -1106,8 +1440,8 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                 return
             }
 
-            val nightGain = if (profile.autoNightBoost && motion.avgLuma < 75f) {
-                (1.0f + ((75f - motion.avgLuma) / 75f) * 1.15f).coerceIn(1.0f, 2.2f)
+            val nightGain = if (profile.autoNightBoost && motion.avgLuma < 65f) {
+                (1.0f + ((65f - motion.avgLuma) / 65f) * 1.05f).coerceIn(1.0f, 2.0f)
             } else {
                 profile.nightBoostGain
             }
@@ -1128,24 +1462,24 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             val triggeredRoiId = motion.triggeredRoiId
-            val targetRoi = rois.firstOrNull { it.id == triggeredRoiId }
             viewModelScope.launch(tfliteDispatcher) {
                 try {
-                    val (boxes, inferMs) = detector.detectFromWorkerBuffer(
-                        cx0, cy0, cx1, cy1, triggeredRoiId, profile, targetRoi
+                    val (roiFilteredBoxes, inferMs) = detector.detectFromWorkerBuffer(
+                        cx0, cy0, cx1, cy1, triggeredRoiId, profile, allRois = rois
                     )
-                    alternateFullFrameScan = profile.enableDualScaleScan && boxes.isEmpty() && !useFullScan
+                    val gatedBoxes = filterBoxesByMotionGate(roiFilteredBoxes, profile, System.currentTimeMillis())
+                    alternateFullFrameScan = profile.enableDualScaleScan && gatedBoxes.isEmpty() && !useFullScan
                     processStage2Results(
-                        boxes = boxes,
+                        boxes = gatedBoxes,
                         inferMs = inferMs,
                         cropRect = floatArrayOf(cx0, cy0, cx1, cy1),
                         profile = profile,
-                        targetRoi = targetRoi,
+                        rois = rois,
                         snapshotArgb = snapCopy,
                         snapW = frame.width,
                         snapH = frame.height,
                         sourceLabel = "Video Test",
-                        roiId = triggeredRoiId,
+                        fallbackRoiId = triggeredRoiId,
                         allowVideoClip = false
                     )
                 } finally {
@@ -1154,6 +1488,59 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             }
         } finally {
             isVideoFrameRunning.set(false)
+        }
+    }
+
+    private fun runCalibrationDiscoveryProbe(
+        px0: Float,
+        py0: Float,
+        px1: Float,
+        py1: Float,
+        profile: SensitivityProfile,
+        rois: List<RoiConfig>,
+        avgLuma: Float
+    ) {
+        val (probeBoxes, inferMs) = detector.detectFromWorkerBuffer(
+            cropX0 = px0,
+            cropY0 = py0,
+            cropX1 = px1,
+            cropY1 = py1,
+            roiId = -1,
+            profile = profile,
+            allRois = rois,
+            overrideConfidence = 0.36f,
+            discoveryProbeMode = true
+        )
+        calibInferMsSamples.add(inferMs)
+        val verifiedMoving = probeBoxes.filter { b ->
+            val energy = if (nativeHandle != 0L) {
+                NativeCore.nativeGetBoxMotionEnergy(nativeHandle, b.x0, b.y0, b.x1, b.y1)
+            } else 0f
+            energy >= 0.05f
+        }
+        for (b in verifiedMoving) {
+            val energy = NativeCore.nativeGetBoxMotionEnergy(nativeHandle, b.x0, b.y0, b.x1, b.y1)
+            calibTargetObs.add(
+                CalibTargetObs(
+                    category = b.category,
+                    confidence = b.confidence,
+                    x0 = b.x0,
+                    y0 = b.y0,
+                    x1 = b.x1,
+                    y1 = b.y1,
+                    motionEnergy = energy,
+                    luma = avgLuma,
+                    inferMs = inferMs
+                )
+            )
+        }
+        if (verifiedMoving.isNotEmpty()) {
+            _uiState.update {
+                it.copy(
+                    detections = verifiedMoving,
+                    calibrationStatusNote = "Locked ${calibTargetObs.size} moving target sample(s)"
+                )
+            }
         }
     }
 
@@ -1220,12 +1607,12 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         inferMs: Float,
         cropRect: FloatArray,
         profile: SensitivityProfile,
-        targetRoi: RoiConfig?,
+        rois: List<RoiConfig>,
         snapshotArgb: IntArray,
         snapW: Int,
         snapH: Int,
         sourceLabel: String,
-        roiId: Int,
+        fallbackRoiId: Int,
         allowVideoClip: Boolean
     ) {
         val now = System.currentTimeMillis()
@@ -1253,7 +1640,16 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
 
-        if (trackedBoxes.isNotEmpty()) {
+        // Strict secondary check: only boxes strictly passing matched Watch ROI effectiveConfidence alert & record
+        val alertBoxes = trackedBoxes.filter { box ->
+            val roi = rois.firstOrNull { it.id == box.roiId && it.enabled && !it.isMask }
+            val cutoff = roi?.effectiveConfidence(profile) ?: profile.confidenceThreshold
+            box.confidence >= cutoff
+        }
+
+        if (alertBoxes.isNotEmpty()) {
+            val primaryRoiId = alertBoxes.maxByOrNull { it.confidence }?.roiId ?: fallbackRoiId
+            val targetRoi = rois.firstOrNull { it.id == primaryRoiId }
             val dwellSec = targetRoi?.let { if (it.useGlobalConfig) profile.dwellSeconds else it.dwellSeconds }
                 ?: profile.dwellSeconds
             val dwellMet = if (dwellSec <= 0) {
@@ -1266,10 +1662,10 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             if (dwellMet && snapW > 0 && snapH > 0 && snapshotArgb.size >= snapW * snapH) {
                 val frameBmp = Bitmap.createBitmap(snapshotArgb, snapW, snapH, Bitmap.Config.ARGB_8888)
                 handleConfirmedDetections(
-                    boxes = trackedBoxes,
+                    boxes = alertBoxes,
                     frameBitmap = frameBmp,
                     sourceLabel = sourceLabel,
-                    roiId = roiId,
+                    roiId = primaryRoiId,
                     targetRoi = targetRoi,
                     allowVideoClip = allowVideoClip
                 )
@@ -1288,6 +1684,9 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             for (b in boxes) {
                 val cx = (b.x0 + b.x1) * 0.5f
                 val cy = (b.y0 + b.y1) * 0.5f
+                val boxMotion = if (nativeHandle != 0L) {
+                    NativeCore.nativeGetBoxMotionEnergy(nativeHandle, b.x0, b.y0, b.x1, b.y1)
+                } else 0.1f
 
                 val matched = activeTracks
                     .filter { it.category == b.category }
@@ -1305,6 +1704,9 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                     matched.cx = cx
                     matched.cy = cy
                     matched.lastSeenMs = now
+                    if (boxMotion >= 0.045f) {
+                        matched.lastMotionMs = now
+                    }
                     matched.history.add(cx to cy)
                     if (matched.history.size > 16) matched.history.removeAt(0)
                     matched.id
@@ -1318,6 +1720,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                             cy = cy,
                             firstSeenMs = now,
                             lastSeenMs = now,
+                            lastMotionMs = now,
                             history = mutableListOf(cx to cy)
                         )
                     )
@@ -1371,47 +1774,49 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val raw = NativeCore.nativeComputeAutoCalibration(nativeHandle)
-        val res = NativeCore.parseAutoCalibration(raw)
-        val sourceTag = if (isVideo) "Video Auto-Calib" else "Camera Auto-Calib"
+        val rustBase = NativeCore.parseAutoCalibration(raw)
+        val sourceTag = if (isVideo) "Video Full-Config Calib" else "Camera Full-Config Calib"
+        val obsSnapshot = synchronized(calibTargetObs) { calibTargetObs.toList() }
+        val lumaSnapshot = synchronized(calibLumaSamples) { calibLumaSamples.toList() }
+        val inferSnapshot = synchronized(calibInferMsSamples) { calibInferMsSamples.toList() }
 
         _uiState.update { state ->
-            val updatedRois = state.rois.map { r ->
-                if (r.id == state.selectedRoiId && !r.isMask && !r.useGlobalConfig) {
-                    r.copy(sensitivity = res.recommendedSensitivity, minAreaPct = res.recommendedMinAreaPct).normalized()
-                } else r
-            }
-            store.saveRois(updatedRois)
+            val currentProf = if (isVideo) state.videoProfile else state.cameraProfile
+            val plan = buildFullCalibPlan(
+                rustBase = rustBase,
+                currentProfile = currentProf,
+                currentRois = state.rois,
+                observations = obsSnapshot,
+                lumaSamples = lumaSnapshot,
+                inferMsSamples = inferSnapshot,
+                sourceTag = sourceTag
+            )
+            store.saveRois(plan.updatedRois)
 
             if (isVideo) {
-                val updated = state.videoProfile.copy(
-                    sensitivity = res.recommendedSensitivity,
-                    minAreaPct = res.recommendedMinAreaPct,
-                    calibratedFrom = sourceTag
-                )
-                store.saveVideoProfile(updated)
+                store.saveVideoProfile(plan.profile)
                 state.copy(
-                    rois = updatedRois,
-                    videoProfile = updated,
+                    rois = plan.updatedRois,
+                    selectedRoiId = plan.updatedRois.firstOrNull { !it.isMask }?.id ?: state.selectedRoiId,
+                    videoProfile = plan.profile,
                     isCalibrating = false,
                     calibrationProgress = 1f,
-                    lastCalibResult = res,
+                    calibrationStatusNote = "",
+                    lastCalibResult = plan.result,
                     showTransferReady = true,
-                    statusMessage = "Calibrated on video: S${res.recommendedSensitivity}% (noise RMS ${"%.1f".format(res.ambientNoiseRms)})"
+                    statusMessage = plan.result.summary
                 )
             } else {
-                val updated = state.cameraProfile.copy(
-                    sensitivity = res.recommendedSensitivity,
-                    minAreaPct = res.recommendedMinAreaPct,
-                    calibratedFrom = sourceTag
-                )
-                store.saveCameraProfile(updated)
+                store.saveCameraProfile(plan.profile)
                 state.copy(
-                    rois = updatedRois,
-                    cameraProfile = updated,
+                    rois = plan.updatedRois,
+                    selectedRoiId = plan.updatedRois.firstOrNull { !it.isMask }?.id ?: state.selectedRoiId,
+                    cameraProfile = plan.profile,
                     isCalibrating = false,
                     calibrationProgress = 1f,
-                    lastCalibResult = res,
-                    statusMessage = "Camera auto-calibrated: S${res.recommendedSensitivity}%"
+                    calibrationStatusNote = "",
+                    lastCalibResult = plan.result,
+                    statusMessage = plan.result.summary
                 )
             }
         }
@@ -1501,7 +1906,6 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                 pushManager.dispatchRemotePush(settings, primary, roiName, jpegBytes)
             }
         }
-
 
         val event = DetectionEvent(
             id = now,

@@ -47,10 +47,10 @@ data class RoiConfig(
     val isMask: Boolean = false,
     val colorHex: Long = 0xFF38BDF8,
     val motionEnergy: Float = 0f,
-    val useGlobalConfig: Boolean = false,
-    val sensitivity: Int = 76,
-    val minAreaPct: Float = 0.22f,
-    val confidenceThreshold: Float = 0.30f,
+    val useGlobalConfig: Boolean = true,
+    val sensitivity: Int = 74,
+    val minAreaPct: Float = 0.25f,
+    val confidenceThreshold: Float = 0.54f,
     val paceFps: Int = 15,
     val detectPerson: Boolean = true,
     val detectCar: Boolean = true,
@@ -70,7 +70,7 @@ data class RoiConfig(
             y1 = ny1,
             sensitivity = sensitivity.coerceIn(1, 100),
             minAreaPct = minAreaPct.coerceIn(0.05f, 4.0f),
-            confidenceThreshold = confidenceThreshold.coerceIn(0.15f, 0.90f),
+            confidenceThreshold = confidenceThreshold.coerceIn(0.20f, 0.95f),
             paceFps = paceFps.coerceIn(1, 30),
             dwellSeconds = dwellSeconds.coerceIn(0, 15),
             cooldownSec = cooldownSec.coerceIn(2, 60)
@@ -85,6 +85,9 @@ data class RoiConfig(
 
     fun effectiveConfidence(global: SensitivityProfile): Float =
         if (useGlobalConfig) global.confidenceThreshold else confidenceThreshold
+
+    fun containsCenter(cx: Float, cy: Float): Boolean =
+        cx in x0..x1 && cy in y0..y1
 
     fun allowsCategory(cat: TargetCategory, global: SensitivityProfile): Boolean {
         val p = if (useGlobalConfig) global.detectPerson else detectPerson
@@ -128,26 +131,27 @@ data class TrackTrail(
 )
 
 data class SensitivityProfile(
-    val sensitivity: Int = 76,
-    val minAreaPct: Float = 0.22f,
-    val confidenceThreshold: Float = 0.30f,
+    val sensitivity: Int = 74,
+    val minAreaPct: Float = 0.25f,
+    val confidenceThreshold: Float = 0.54f,
     val strideStep: Int = 2,
     val detectPerson: Boolean = true,
     val detectCar: Boolean = true,
     val detectAnimal: Boolean = true,
     val nightBoostGain: Float = 1.0f,
-    val autoNightBoost: Boolean = true,
+    val autoNightBoost: Boolean = false,
+    val motionGateEnabled: Boolean = true,
     val dwellSeconds: Int = 0,
     val cameraTargetFps: Int = 30,
     val processingTargetFps: Int = 15,
-    val analysisResolution: AnalysisResolution = AnalysisResolution.SD_480P,
+    val analysisResolution: AnalysisResolution = AnalysisResolution.HD_720P,
     val useFrontCamera: Boolean = false,
     val exposureEv: Int = 0,
     val enableDualScaleScan: Boolean = true,
     val nmsIouThreshold: Float = 0.45f,
-    val minBoxSizePct: Float = 1.2f,
-    val maxBoxSizePct: Float = 94f,
-    val detectionHoldMs: Int = 1800,
+    val minBoxSizePct: Float = 1.6f,
+    val maxBoxSizePct: Float = 88f,
+    val detectionHoldMs: Int = 1600,
     val calibratedFrom: String = "Default"
 )
 
@@ -155,7 +159,18 @@ data class AutoCalibResult(
     val recommendedSensitivity: Int,
     val recommendedMinAreaPct: Float,
     val ambientNoiseRms: Float,
-    val peakNoiseDelta: Float
+    val peakNoiseDelta: Float,
+    val recommendedConfidence: Float = 0.54f,
+    val recommendedStrideStep: Int = 2,
+    val recommendedMinBoxPct: Float = 1.6f,
+    val recommendedMaxBoxPct: Float = 88f,
+    val recommendedProcFps: Int = 15,
+    val recommendedDualScale: Boolean = true,
+    val recommendedAutoNightBoost: Boolean = false,
+    val recommendedNightGain: Float = 1.0f,
+    val observedTargetsCount: Int = 0,
+    val learnedZonesCount: Int = 0,
+    val summary: String = ""
 )
 
 data class MotionAnalysis(

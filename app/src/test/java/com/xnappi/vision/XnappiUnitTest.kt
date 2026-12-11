@@ -1,11 +1,15 @@
 package com.xnappi.vision
 
 import com.xnappi.vision.ml.ObjectDetectorEngine
+import com.xnappi.vision.model.AutoCalibResult
 import com.xnappi.vision.model.DetectionBox
 import com.xnappi.vision.model.RoiConfig
 import com.xnappi.vision.model.SensitivityProfile
 import com.xnappi.vision.model.TargetCategory
+import com.xnappi.vision.ui.CalibTargetObs
+import com.xnappi.vision.ui.XnappiViewModel
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -48,9 +52,104 @@ class XnappiUnitTest {
         assertEquals(100, norm.sensitivity)
         assertEquals(30, norm.paceFps)
 
-        val global = SensitivityProfile(sensitivity = 45, confidenceThreshold = 0.55f)
+        val global = SensitivityProfile(sensitivity = 45, confidenceThreshold = 0.65f)
         assertEquals(100, norm.effectiveSensitivity(global))
-        assertEquals(45, norm.copy(useGlobalConfig = true).effectiveSensitivity(global))
+        assertEquals(0.54f, norm.effectiveConfidence(global), 0.001f)
+        val synced = norm.copy(useGlobalConfig = true)
+        assertEquals(45, synced.effectiveSensitivity(global))
+        assertEquals(0.65f, synced.effectiveConfidence(global), 0.001f)
+    }
+
+    @Test
+    fun strictFilterDropsSubThresholdOutsideRoiAndMaskedBoxes() {
+        val profile = SensitivityProfile(
+            confidenceThreshold = 0.60f,
+            minBoxSizePct = 1.5f,
+            maxBoxSizePct = 88f
+        )
+        val rois = listOf(
+            RoiConfig(
+                id = 1,
+                name = "Entry",
+                x0 = 0.10f,
+                y0 = 0.20f,
+                x1 = 0.50f,
+                y1 = 0.80f,
+                enabled = true,
+                isMask = false,
+                useGlobalConfig = true
+            ),
+            RoiConfig(
+                id = 2,
+                name = "TreeMask",
+                x0 = 0.12f,
+                y0 = 0.22f,
+                x1 = 0.24f,
+                y1 = 0.42f,
+                enabled = true,
+                isMask = true
+            )
+        )
+        val candidates = listOf(
+            // 1. Sub-threshold (0.55 < 0.60) inside Entry -> MUST BE DROPPED
+            DetectionBox(TargetCategory.PERSON, "person", 0.55f, 0.30f, 0.30f, 0.42f, 0.70f, 10, 1),
+            // 2. High score (0.92) outside all Watch ROIs -> MUST BE DROPPED
+            DetectionBox(TargetCategory.PERSON, "person", 0.92f, 0.70f, 0.30f, 0.85f, 0.75f, 10, 1),
+            // 3. High score (0.90) centered inside TreeMask -> MUST BE DROPPED
+            DetectionBox(TargetCategory.PERSON, "person", 0.90f, 0.14f, 0.25f, 0.22f, 0.40f, 12, 1),
+            // 4. Valid high score (0.72 >= 0.60) inside Entry and unmasked -> MUST PASS
+            DetectionBox(TargetCategory.CAR, "car", 0.72f, 0.32f, 0.45f, 0.48f, 0.75f, 18, 1)
+        )
+
+        val kept = ObjectDetectorEngine.filterDetectionsByRoiAndThreshold(
+            candidates = candidates,
+            rois = rois,
+            profile = profile,
+            preferredRoiId = 1
+        )
+        assertEquals("Only 1 valid box should survive strict filter", 1, kept.size)
+        assertEquals(TargetCategory.CAR, kept[0].category)
+        assertEquals(0.72f, kept[0].confidence, 0.001f)
+    }
+
+    @Test
+    fun fullConfigAutoCalibrationTunesAllParamsAndLearnsTargetPlaces() {
+        val rustBase = AutoCalibResult(
+            recommendedSensitivity = 70,
+            recommendedMinAreaPct = 0.22f,
+            ambientNoiseRms = 1.9f,
+            peakNoiseDelta = 5.4f
+        )
+        val initialProfile = SensitivityProfile(confidenceThreshold = 0.54f, autoNightBoost = true)
+        val initialRois = listOf(
+            RoiConfig(1, "DefaultZone", 0.05f, 0.05f, 0.95f, 0.95f, enabled = true, isMask = false),
+            RoiConfig(2, "StaticSignMask", 0.80f, 0.05f, 0.95f, 0.25f, enabled = true, isMask = true)
+        )
+        val observations = listOf(
+            CalibTargetObs(TargetCategory.PERSON, 0.62f, 0.14f, 0.32f, 0.24f, 0.64f, 0.30f, 118f, 32f),
+            CalibTargetObs(TargetCategory.PERSON, 0.66f, 0.15f, 0.33f, 0.25f, 0.65f, 0.28f, 120f, 34f),
+            CalibTargetObs(TargetCategory.CAR, 0.71f, 0.62f, 0.44f, 0.86f, 0.68f, 0.42f, 119f, 30f)
+        )
+        val plan = XnappiViewModel.buildFullCalibPlan(
+            rustBase = rustBase,
+            currentProfile = initialProfile,
+            currentRois = initialRois,
+            observations = observations,
+            lumaSamples = listOf(118f, 120f, 119f),
+            inferMsSamples = listOf(32f, 34f, 30f),
+            sourceTag = "Video Full-Config Calib"
+        )
+
+        assertTrue(plan.profile.motionGateEnabled)
+        assertFalse("Daylight scene luma 119 must disable autoNightBoost", plan.profile.autoNightBoost)
+        assertTrue("Recommended conf should sit safely below 0.62f target", plan.result.recommendedConfidence in 0.48f..0.58f)
+        assertEquals(2, plan.result.learnedZonesCount)
+        assertTrue("Ignore mask must be preserved", plan.updatedRois.any { it.isMask && it.name == "StaticSignMask" })
+        val learnedWatch = plan.updatedRois.filter { !it.isMask }
+        assertEquals(2, learnedWatch.size)
+        // Person zone placed around x=0.14..0.25, Car zone around x=0.62..0.86
+        assertTrue(learnedWatch.any { it.detectPerson && !it.detectCar && it.x0 < 0.16f && it.x1 > 0.24f })
+        assertTrue(learnedWatch.any { it.detectCar && !it.detectPerson && it.x0 < 0.63f && it.x1 > 0.85f })
     }
 
     @Test

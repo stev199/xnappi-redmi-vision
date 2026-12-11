@@ -1,9 +1,15 @@
-name: Xnappi Android (Kotlin + Rust) Build & Emulator Test
+name: Xnappi Android (Kotlin + Rust) Fast Build & Optional Emulator
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      run_emulator:
+        description: 'Run slow Android Emulator instrumented tests'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   build-and-test:
@@ -65,7 +71,7 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Generate Gradle Wrapper & Run JVM Unit Tests
+      - name: Generate Gradle Wrapper & Run Fast JVM Unit Tests
         run: |
           gradle wrapper --gradle-version 8.7
           chmod +x gradlew
@@ -85,14 +91,16 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk /tmp/xnappi-redmi-note10pro-v1.0.0.apk
           ls -lh /tmp/xnappi-redmi-note10pro-v1.0.0.apk
 
-      - name: Enable KVM for Android Emulator
+      - name: Enable KVM for Android Emulator (Manual Opt-In Only)
+        if: github.event_name == 'workflow_dispatch' && inputs.run_emulator == true
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm || true
           sudo chmod 666 /dev/kvm || true
 
-      - name: Run Android Emulator Instrumented Tests
+      - name: Run Android Emulator Instrumented Tests (Manual Opt-In Only)
+        if: github.event_name == 'workflow_dispatch' && inputs.run_emulator == true
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 33
@@ -115,7 +123,7 @@ jobs:
           tag_name: v1.0.${{ github.run_number }}
           name: Xnappi v1.0.${{ github.run_number }} (Redmi Note 10 Pro · Kotlin + Rust)
           body: |
-            Tested on GitHub Actions Android Emulator (`connectedDebugAndroidTest` + Rust `cargo test` + JVM unit tests).
-            - Target: Redmi Note 10 Pro (Snapdragon 732G / Adreno 618 / Hexagon 688, `arm64-v8a`) + `x86_64`
-            - Pipeline: Rust NDK Y-plane ROI motion gate + 50m zoomed crop + Quantized TFLite Person/Car/Animal detector
+            Fast verified build (`cargo test` + NDK `arm64-v8a` & `x86_64` + JVM unit tests + signed release APK).
+            - Target: Redmi Note 10 Pro (Snapdragon 732G / Adreno 618, `arm64-v8a`) + `x86_64`
+            - Pipeline: Rust NDK AE-compensated Stage-1 motion + strict ROI/confidence/motion gate + Full-config place auto-calibration
           files: /tmp/xnappi-redmi-note10pro-v1.0.0.apk

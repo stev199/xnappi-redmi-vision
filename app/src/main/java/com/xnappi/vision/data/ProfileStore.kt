@@ -21,6 +21,8 @@ class ProfileStore(context: Context) {
         context.getSharedPreferences("xnappi_prefs_v1", Context.MODE_PRIVATE)
 
     companion object {
+        private const val KEY_SCHEMA_VERSION = "prefs_schema_version"
+        private const val CURRENT_SCHEMA_VERSION = 2
         private const val KEY_ROIS = "rois_json"
         private const val KEY_TRIPWIRE = "tripwire_json"
         private const val KEY_HEATMAP_ENABLED = "heatmap_enabled"
@@ -33,7 +35,48 @@ class ProfileStore(context: Context) {
         private const val KEY_EVENTS = "events_json"
     }
 
-    fun loadRois(): List<RoiConfig> {
+    init {
+        migrateSchemaIfNeeded()
+    }
+
+    private fun migrateSchemaIfNeeded() {
+        val ver = prefs.getInt(KEY_SCHEMA_VERSION, 1)
+        if (ver >= CURRENT_SCHEMA_VERSION) return
+
+        // Upgrade legacy phantom-prone 0.28/0.30 defaults cleanly without wiping user zones/alerts
+        val rois = loadRoisInternal()
+        if (rois.isNotEmpty()) {
+            val migratedRois = rois.map { r ->
+                if (!r.useGlobalConfig && r.confidenceThreshold < 0.42f &&
+                    (r.name == "50m Entry Gate" || r.name == "Driveway 50m")
+                ) {
+                    r.copy(useGlobalConfig = true, confidenceThreshold = 0.54f)
+                } else {
+                    r
+                }
+            }
+            saveRois(migratedRois)
+        }
+        listOf(KEY_CAMERA_PROFILE, KEY_VIDEO_PROFILE).forEach { key ->
+            val p = loadProfile(key)
+            if (p.confidenceThreshold < 0.42f || p.calibratedFrom == "Default") {
+                saveProfile(
+                    key,
+                    p.copy(
+                        confidenceThreshold = maxOf(p.confidenceThreshold, 0.54f),
+                        motionGateEnabled = true,
+                        autoNightBoost = false,
+                        minBoxSizePct = maxOf(p.minBoxSizePct, 1.6f)
+                    )
+                )
+            }
+        }
+        prefs.edit().putInt(KEY_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION).apply()
+    }
+
+    fun loadRois(): List<RoiConfig> = loadRoisInternal()
+
+    private fun loadRoisInternal(): List<RoiConfig> {
         val raw = prefs.getString(KEY_ROIS, null)
         if (raw.isNullOrBlank()) {
             return listOf(
@@ -47,9 +90,10 @@ class ProfileStore(context: Context) {
                     enabled = true,
                     isMask = false,
                     colorHex = 0xFF38BDF8,
-                    sensitivity = 78,
-                    minAreaPct = 0.20f,
-                    confidenceThreshold = 0.28f,
+                    useGlobalConfig = true,
+                    sensitivity = 74,
+                    minAreaPct = 0.25f,
+                    confidenceThreshold = 0.54f,
                     paceFps = 15
                 ),
                 RoiConfig(
@@ -62,9 +106,10 @@ class ProfileStore(context: Context) {
                     enabled = true,
                     isMask = false,
                     colorHex = 0xFFF59E0B,
+                    useGlobalConfig = true,
                     sensitivity = 72,
-                    minAreaPct = 0.24f,
-                    confidenceThreshold = 0.30f,
+                    minAreaPct = 0.25f,
+                    confidenceThreshold = 0.54f,
                     paceFps = 12
                 )
             )
@@ -85,10 +130,10 @@ class ProfileStore(context: Context) {
                         enabled = o.optBoolean("enabled", true),
                         isMask = o.optBoolean("isMask", false),
                         colorHex = o.optLong("colorHex", 0xFF38BDF8),
-                        useGlobalConfig = o.optBoolean("useGlobalConfig", false),
-                        sensitivity = o.optInt("sensitivity", 76),
-                        minAreaPct = o.optDouble("minAreaPct", 0.22).toFloat(),
-                        confidenceThreshold = o.optDouble("confidenceThreshold", 0.30).toFloat(),
+                        useGlobalConfig = o.optBoolean("useGlobalConfig", true),
+                        sensitivity = o.optInt("sensitivity", 74),
+                        minAreaPct = o.optDouble("minAreaPct", 0.25).toFloat(),
+                        confidenceThreshold = o.optDouble("confidenceThreshold", 0.54).toFloat(),
                         paceFps = o.optInt("paceFps", 15),
                         detectPerson = o.optBoolean("detectPerson", true),
                         detectCar = o.optBoolean("detectCar", true),
@@ -194,22 +239,23 @@ class ProfileStore(context: Context) {
         val raw = prefs.getString(key, null) ?: return SensitivityProfile()
         return try {
             val o = JSONObject(raw)
-            val resName = o.optString("analysisResolution", AnalysisResolution.SD_480P.name)
+            val resName = o.optString("analysisResolution", AnalysisResolution.HD_720P.name)
             val res = try {
                 AnalysisResolution.valueOf(resName)
             } catch (_: Throwable) {
-                AnalysisResolution.SD_480P
+                AnalysisResolution.HD_720P
             }
             SensitivityProfile(
-                sensitivity = o.optInt("sensitivity", 76).coerceIn(1, 100),
-                minAreaPct = o.optDouble("minAreaPct", 0.22).toFloat(),
-                confidenceThreshold = o.optDouble("confidenceThreshold", 0.30).toFloat(),
+                sensitivity = o.optInt("sensitivity", 74).coerceIn(1, 100),
+                minAreaPct = o.optDouble("minAreaPct", 0.25).toFloat(),
+                confidenceThreshold = o.optDouble("confidenceThreshold", 0.54).toFloat().coerceIn(0.20f, 0.95f),
                 strideStep = o.optInt("strideStep", 2).coerceIn(1, 5),
                 detectPerson = o.optBoolean("detectPerson", true),
                 detectCar = o.optBoolean("detectCar", true),
                 detectAnimal = o.optBoolean("detectAnimal", true),
                 nightBoostGain = o.optDouble("nightBoostGain", 1.0).toFloat(),
-                autoNightBoost = o.optBoolean("autoNightBoost", true),
+                autoNightBoost = o.optBoolean("autoNightBoost", false),
+                motionGateEnabled = o.optBoolean("motionGateEnabled", true),
                 dwellSeconds = o.optInt("dwellSeconds", 0).coerceIn(0, 15),
                 cameraTargetFps = o.optInt("cameraTargetFps", 30).coerceIn(15, 60),
                 processingTargetFps = o.optInt("processingTargetFps", 15).coerceIn(1, 30),
@@ -218,9 +264,9 @@ class ProfileStore(context: Context) {
                 exposureEv = o.optInt("exposureEv", 0).coerceIn(-4, 4),
                 enableDualScaleScan = o.optBoolean("enableDualScaleScan", true),
                 nmsIouThreshold = o.optDouble("nmsIouThreshold", 0.45).toFloat().coerceIn(0.20f, 0.80f),
-                minBoxSizePct = o.optDouble("minBoxSizePct", 1.2).toFloat().coerceIn(0.4f, 15.0f),
-                maxBoxSizePct = o.optDouble("maxBoxSizePct", 94.0).toFloat().coerceIn(30.0f, 100.0f),
-                detectionHoldMs = o.optInt("detectionHoldMs", 1800).coerceIn(500, 5000),
+                minBoxSizePct = o.optDouble("minBoxSizePct", 1.6).toFloat().coerceIn(0.5f, 15.0f),
+                maxBoxSizePct = o.optDouble("maxBoxSizePct", 88.0).toFloat().coerceIn(30.0f, 100.0f),
+                detectionHoldMs = o.optInt("detectionHoldMs", 1600).coerceIn(500, 5000),
                 calibratedFrom = o.optString("calibratedFrom", "Default")
             )
         } catch (_: Throwable) {
@@ -239,6 +285,7 @@ class ProfileStore(context: Context) {
             put("detectAnimal", p.detectAnimal)
             put("nightBoostGain", p.nightBoostGain.toDouble())
             put("autoNightBoost", p.autoNightBoost)
+            put("motionGateEnabled", p.motionGateEnabled)
             put("dwellSeconds", p.dwellSeconds)
             put("cameraTargetFps", p.cameraTargetFps)
             put("processingTargetFps", p.processingTargetFps)

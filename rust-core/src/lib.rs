@@ -236,13 +236,17 @@ impl MotionRoiEngine {
             *cell *= 0.84;
         }
 
-        let mut raw_diff_grid = vec![0.0f32; gw * gh];
-        let mut mask_grid = vec![0u8; gw * gh];
+        let total_cells = gw * gh;
+        let mut cur_grid = vec![0.0f32; total_cells];
+        let mut signed_diff_grid = vec![0.0f32; total_cells];
+        let mut mask_grid = vec![0u8; total_cells];
         let mut luma_sum = 0.0f32;
+        let mut signed_sum = 0.0f32;
+        let mut pos_count = 0usize;
+        let mut neg_count = 0usize;
 
         for gy in 0..gh {
             let dy = (gy as f32 + 0.5) / gh as f32;
-            let hy = (gy / mult).min(HEATMAP_H - 1);
             for gx in 0..gw {
                 let dx = (gx as f32 + 0.5) / gw as f32;
                 let (sxn, syn) = display_to_source_norm(dx, dy, rotation_deg);
@@ -252,16 +256,41 @@ impl MotionRoiEngine {
                 let cur = y_bytes[sy * row_stride + sx] as f32;
                 luma_sum += cur;
                 let idx = gy * gw + gx;
+                cur_grid[idx] = cur;
+                let sdiff = cur - self.bg_luma[idx];
+                signed_diff_grid[idx] = sdiff;
+                signed_sum += sdiff;
+                if sdiff > 2.5 {
+                    pos_count += 1;
+                } else if sdiff < -2.5 {
+                    neg_count += 1;
+                }
+                if masks.iter().any(|m| dx >= m.x0 && dx <= m.x1 && dy >= m.y0 && dy <= m.y1) {
+                    mask_grid[idx] = 1;
+                }
+            }
+        }
+
+        // Suppress global auto-exposure / illumination flicker across empty scenes
+        let mean_delta = signed_sum / total_cells as f32;
+        let dominant_frac = (pos_count.max(neg_count) as f32) / total_cells as f32;
+        let is_global_ae_shift = dominant_frac >= 0.62 && mean_delta.abs() > 2.5;
+        let global_offset = if is_global_ae_shift { mean_delta } else { 0.0 };
+
+        let mut raw_diff_grid = vec![0.0f32; total_cells];
+        for gy in 0..gh {
+            let hy = (gy / mult).min(HEATMAP_H - 1);
+            for gx in 0..gw {
+                let idx = gy * gw + gx;
+                let cur = cur_grid[idx];
                 let bg = self.bg_luma[idx];
-                let diff = (cur - bg).abs();
+                let diff = (signed_diff_grid[idx] - global_offset).abs();
                 raw_diff_grid[idx] = diff;
 
-                let masked = masks
-                    .iter()
-                    .any(|m| dx >= m.x0 && dx <= m.x1 && dy >= m.y0 && dy <= m.y1);
-                if masked {
-                    mask_grid[idx] = 1;
+                if mask_grid[idx] == 1 {
                     self.bg_luma[idx] = bg + (cur - bg) * alpha;
+                } else if is_global_ae_shift && diff <= heat_thresh {
+                    self.bg_luma[idx] = bg + (cur - bg) * 0.55;
                 } else if diff > heat_thresh {
                     let inst_heat = ((diff - heat_thresh * 0.45) / 68.0).clamp(0.0, 1.0);
                     let hx = (gx / mult).min(HEATMAP_W - 1);
@@ -276,7 +305,7 @@ impl MotionRoiEngine {
             }
         }
 
-        let avg_luma = luma_sum / (gw * gh) as f32;
+        let avg_luma = luma_sum / total_cells as f32;
 
         let mut per_roi_energy = vec![0.0f32; rois.len()];
         let mut best_roi_id = -1;
@@ -324,12 +353,19 @@ impl MotionRoiEngine {
                     if mask_grid[idx] == 0 {
                         let d = raw_diff_grid[idx];
                         if d > roi_thresh {
-                            active_samples += 1;
-                            sum_excess += (d - roi_thresh) / 255.0;
-                            if gx < min_gx { min_gx = gx; }
-                            if gy < min_gy { min_gy = gy; }
-                            if gx > max_gx { max_gx = gx; }
-                            if gy > max_gy { max_gy = gy; }
+                            let neighbor_thresh = roi_thresh * 0.65;
+                            let has_neighbor = (gx > 0 && raw_diff_grid[idx - 1] > neighbor_thresh)
+                                || (gx + 1 < gw && raw_diff_grid[idx + 1] > neighbor_thresh)
+                                || (gy > 0 && raw_diff_grid[idx - gw] > neighbor_thresh)
+                                || (gy + 1 < gh && raw_diff_grid[idx + gw] > neighbor_thresh);
+                            if has_neighbor {
+                                active_samples += 1;
+                                sum_excess += (d - roi_thresh) / 255.0;
+                                if gx < min_gx { min_gx = gx; }
+                                if gy < min_gy { min_gy = gy; }
+                                if gx > max_gx { max_gx = gx; }
+                                if gy > max_gy { max_gy = gy; }
+                            }
                         }
                     }
                 }
@@ -425,6 +461,30 @@ impl MotionRoiEngine {
             x1.clamp(0.04, 1.0),
             y1.clamp(0.04, 1.0),
         )
+    }
+
+    pub fn compute_box_motion_energy(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+        let bx0 = x0.clamp(0.0, 0.99);
+        let by0 = y0.clamp(0.0, 0.99);
+        let bx1 = x1.clamp(bx0 + 0.01, 1.0);
+        let by1 = y1.clamp(by0 + 0.01, 1.0);
+        let hx0 = ((bx0 * HEATMAP_W as f32).floor() as usize).min(HEATMAP_W - 1);
+        let hy0 = ((by0 * HEATMAP_H as f32).floor() as usize).min(HEATMAP_H - 1);
+        let hx1 = ((bx1 * HEATMAP_W as f32).ceil() as usize).clamp(hx0 + 1, HEATMAP_W);
+        let hy1 = ((by1 * HEATMAP_H as f32).ceil() as usize).clamp(hy0 + 1, HEATMAP_H);
+        let mut peak = 0.0f32;
+        let mut sum = 0.0f32;
+        let mut count = 0usize;
+        for hy in hy0..hy1 {
+            for hx in hx0..hx1 {
+                let v = self.heatmap[hy * HEATMAP_W + hx];
+                if v > peak { peak = v; }
+                sum += v;
+                count += 1;
+            }
+        }
+        let mean = if count > 0 { sum / count as f32 } else { 0.0 };
+        (peak * 0.70 + mean * 0.30).clamp(0.0, 1.0)
     }
 
     pub fn write_heatmap_argb(&self, palette: i32, out_argb: &mut [i32]) {
@@ -1196,6 +1256,26 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
 }
 
 #[no_mangle]
+pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativeGetBoxMotionEnergy(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    x0: jfloat,
+    y0: jfloat,
+    x1: jfloat,
+    y1: jfloat,
+) -> jfloat {
+    if handle == 0 {
+        return 0.0;
+    }
+    let lock = &*(handle as *const Mutex<MotionRoiEngine>);
+    let Ok(engine) = lock.lock() else {
+        return 0.0;
+    };
+    engine.compute_box_motion_energy(x0, y0, x1, y1)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativeGetAbiInfo<'local>(
     env: JNIEnv<'local>,
     _class: JClass<'local>,
@@ -1307,6 +1387,44 @@ mod tests {
         assert!(res2.per_roi_energy[1] < 0.0, "Skipped pace ROI must report -1.0 sentinel");
     }
 
+    #[test]
+    fn global_exposure_shift_does_not_trigger_empty_room_motion() {
+        let mut engine = MotionRoiEngine::new();
+        let w = 160usize;
+        let h = 120usize;
+        let bg = vec![60u8; w * h];
+        let rois = vec![mk_roi(1, 0.05, 0.05, 0.95, 0.95, false, 85, true)];
+        engine.analyze_y_plane_display_aligned(&bg, w, h, w, 0, &rois, 85, 0.20, 2);
+
+        // Uniform +25 brightness jump across 100% of frame (Camera2 auto-exposure step)
+        let ae_shifted = vec![85u8; w * h];
+        let res = engine.analyze_y_plane_display_aligned(&ae_shifted, w, h, w, 0, &rois, 85, 0.20, 2);
+        assert!(!res.triggered, "Uniform global AE brightness shift must NOT trigger motion");
+        assert!(engine.compute_box_motion_energy(0.2, 0.2, 0.5, 0.6) < 0.02);
+    }
+
+    #[test]
+    fn box_motion_energy_distinguishes_moving_object_from_empty_corner() {
+        let mut engine = MotionRoiEngine::new();
+        let w = 160usize;
+        let h = 120usize;
+        let bg = vec![50u8; w * h];
+        let rois = vec![mk_roi(1, 0.05, 0.05, 0.95, 0.95, false, 75, true)];
+        engine.analyze_y_plane_display_aligned(&bg, w, h, w, 0, &rois, 75, 0.20, 2);
+
+        let mut moved = bg.clone();
+        for y in 20..45 {
+            for x in 20..45 {
+                moved[y * w + x] = 220;
+            }
+        }
+        let res = engine.analyze_y_plane_display_aligned(&moved, w, h, w, 0, &rois, 75, 0.20, 2);
+        assert!(res.triggered);
+        let moving_energy = engine.compute_box_motion_energy(0.10, 0.14, 0.30, 0.40);
+        let empty_energy = engine.compute_box_motion_energy(0.65, 0.65, 0.90, 0.90);
+        assert!(moving_energy > 0.25, "Moving box must have high energy, got {}", moving_energy);
+        assert!(empty_energy < 0.02, "Empty corner must have near-zero energy, got {}", empty_energy);
+    }
     #[test]
     fn close_target_crop_expands_up_to_full_frame_without_clipping() {
         let (x0, y0, x1, y1) = MotionRoiEngine::compute_50m_zoom_crop(0.2, 0.15, 0.7, 0.85, 0.75);

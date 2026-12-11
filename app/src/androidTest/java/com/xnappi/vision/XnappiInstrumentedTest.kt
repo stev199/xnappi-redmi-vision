@@ -24,8 +24,8 @@ import com.xnappi.vision.ui.MainActivity
 import com.xnappi.vision.video.VideoControlHandle
 import com.xnappi.vision.video.VideoDecodedFrame
 import com.xnappi.vision.video.VideoTestRunner
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -115,15 +115,16 @@ class XnappiInstrumentedTest {
         val controls = VideoControlHandle().apply { targetFps.set(30) }
         var frames = 0
         val t0 = SystemClock.elapsedRealtime()
-        try {
+        lateinit var streamJob: Job
+        streamJob = launch {
             runner.streamFrames(null, controls) {
                 frames++
                 if (frames >= 12) {
-                    this.cancel("done")
+                    streamJob.cancel()
                 }
             }
-        } catch (_: CancellationException) {
         }
+        streamJob.join()
         val elapsedMs = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
         val measuredFps = frames * 1000f / elapsedMs
         assertTrue("Expected > 8 FPS in video runner, got $measuredFps FPS ($frames frames in ${elapsedMs}ms)", measuredFps > 8f)
@@ -147,40 +148,43 @@ class XnappiInstrumentedTest {
         var frames = 0
         val argbOut = IntArray(320 * 240)
         try {
-            runner.streamFrames(Uri.fromFile(mp4File), controls) { decoded ->
-                when (decoded) {
-                    is VideoDecodedFrame.YuvFrame -> {
-                        val img = decoded.image
-                        val yp = img.planes[0]
-                        val up = img.planes[1]
-                        val vp = img.planes[2]
-                        NativeCore.nativeYuvToArgbRotated(
-                            yp.buffer, yp.buffer.position(),
-                            up.buffer, up.buffer.position(),
-                            vp.buffer, vp.buffer.position(),
-                            img.width, img.height,
-                            yp.rowStride, up.rowStride, up.pixelStride,
-                            decoded.rotationDeg, 320, 240, argbOut
-                        )
-                        NativeCore.nativeAnalyzeYPlane(
-                            handle, yp.buffer, yp.buffer.position(),
-                            img.width, img.height, yp.rowStride,
-                            decoded.rotationDeg, roiFlat, 70, 0.25f, 2
-                        )
+            lateinit var streamJob: Job
+            streamJob = launch {
+                runner.streamFrames(Uri.fromFile(mp4File), controls) { decoded ->
+                    when (decoded) {
+                        is VideoDecodedFrame.YuvFrame -> {
+                            val img = decoded.image
+                            val yp = img.planes[0]
+                            val up = img.planes[1]
+                            val vp = img.planes[2]
+                            NativeCore.nativeYuvToArgbRotated(
+                                yp.buffer, yp.buffer.position(),
+                                up.buffer, up.buffer.position(),
+                                vp.buffer, vp.buffer.position(),
+                                img.width, img.height,
+                                yp.rowStride, up.rowStride, up.pixelStride,
+                                decoded.rotationDeg, 320, 240, argbOut
+                            )
+                            NativeCore.nativeAnalyzeYPlane(
+                                handle, yp.buffer, yp.buffer.position(),
+                                img.width, img.height, yp.rowStride,
+                                decoded.rotationDeg, roiFlat, 70, 0.25f, 2
+                            )
+                        }
+                        is VideoDecodedFrame.ArgbFrame -> {
+                            NativeCore.nativeAnalyzeArgb(
+                                handle, decoded.argb, decoded.width, decoded.height,
+                                roiFlat, 70, 0.25f, 2
+                            )
+                        }
                     }
-                    is VideoDecodedFrame.ArgbFrame -> {
-                        NativeCore.nativeAnalyzeArgb(
-                            handle, decoded.argb, decoded.width, decoded.height,
-                            roiFlat, 70, 0.25f, 2
-                        )
+                    frames++
+                    if (frames >= 6) {
+                        streamJob.cancel()
                     }
-                }
-                frames++
-                if (frames >= 6) {
-                    this.cancel("done")
                 }
             }
-        } catch (_: CancellationException) {
+            streamJob.join()
         } finally {
             NativeCore.nativeDestroyEngine(handle)
             mp4File.delete()

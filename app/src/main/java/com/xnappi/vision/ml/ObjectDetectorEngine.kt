@@ -48,6 +48,80 @@ class ObjectDetectorEngine(private val context: Context) {
             return nominalMeters.roundToInt().coerceIn(2, 90)
         }
 
+        /**
+         * Strict per-box filtering:
+         * 1. Reject boxes inside enabled Ignore Masks.
+         * 2. If enabled Watch ROIs exist (and not in calibration-discovery mode), require box center
+         *    to fall inside an enabled Watch ROI.
+         * 3. Enforce exact effectiveConfidence threshold (NO box below threshold ever passes!).
+         * 4. Enforce category permission + size bounds + aspect ratio sanity + NMS.
+         */
+        fun filterDetectionsByRoiAndThreshold(
+            candidates: List<DetectionBox>,
+            rois: List<RoiConfig>,
+            profile: SensitivityProfile,
+            preferredRoiId: Int = -1,
+            overrideConfidence: Float? = null,
+            discoveryProbeMode: Boolean = false
+        ): List<DetectionBox> {
+            val masks = rois.filter { it.enabled && it.isMask }
+            val watchRois = rois.filter { it.enabled && !it.isMask }
+            val minBoxNorm = profile.minBoxSizePct / 100f
+            val maxBoxNorm = profile.maxBoxSizePct / 100f
+
+            val filtered = ArrayList<DetectionBox>(candidates.size)
+            for (cand in candidates) {
+                val score = cand.confidence
+                if (score.isNaN() || score <= 0f) continue
+
+                val bw = cand.x1 - cand.x0
+                val bh = cand.y1 - cand.y0
+                if (bw <= 0.008f || bh <= 0.008f) continue
+                val ratio = bw / bh
+                if (ratio > 9f || ratio < (1f / 9f)) continue
+
+                val maxDim = max(bw, bh)
+                if (!discoveryProbeMode && (maxDim < minBoxNorm || maxDim > maxBoxNorm)) continue
+
+                val cx = (cand.x0 + cand.x1) * 0.5f
+                val cy = (cand.y0 + cand.y1) * 0.5f
+
+                // 1. Ignore masks ALWAYS block any detection centered inside them
+                if (masks.any { it.containsCenter(cx, cy) }) continue
+
+                // 2. Match Watch ROI containing box center
+                val matchingWatch = if (watchRois.isNotEmpty() && !discoveryProbeMode) {
+                    val hits = watchRois.filter { it.containsCenter(cx, cy) }
+                    if (hits.isEmpty()) continue
+                    hits.firstOrNull { it.id == preferredRoiId }
+                        ?: hits.maxByOrNull { it.effectiveConfidence(profile) }!!
+                } else {
+                    watchRois.firstOrNull { it.containsCenter(cx, cy) }
+                }
+
+                // 3. Strictly enforce confidence threshold (zero tolerance for sub-threshold alerts)
+                val cutoff = overrideConfidence
+                    ?: matchingWatch?.effectiveConfidence(profile)
+                    ?: profile.confidenceThreshold
+                if (score < cutoff) continue
+
+                // 4. Enforce category permission
+                if (!discoveryProbeMode) {
+                    val catAllowed = matchingWatch?.allowsCategory(cand.category, profile) ?: when (cand.category) {
+                        TargetCategory.PERSON -> profile.detectPerson
+                        TargetCategory.CAR -> profile.detectCar
+                        TargetCategory.ANIMAL -> profile.detectAnimal
+                    }
+                    if (!catAllowed) continue
+                }
+
+                filtered.add(
+                    cand.copy(roiId = matchingWatch?.id ?: preferredRoiId)
+                )
+            }
+            return applyNms(filtered, profile.nmsIouThreshold)
+        }
+
         fun applyNms(boxes: List<DetectionBox>, iouThreshold: Float): List<DetectionBox> {
             if (boxes.size <= 1) return boxes
             val sorted = boxes.sortedByDescending { it.confidence }
@@ -218,7 +292,9 @@ class ObjectDetectorEngine(private val context: Context) {
         cropY1: Float,
         roiId: Int,
         profile: SensitivityProfile,
-        targetRoi: RoiConfig? = null
+        allRois: List<RoiConfig> = emptyList(),
+        overrideConfidence: Float? = null,
+        discoveryProbeMode: Boolean = false
     ): Pair<List<DetectionBox>, Float> {
         val interp = interpreter ?: return Pair(emptyList(), 0f)
         workerRgbBuffer.rewind()
@@ -241,24 +317,15 @@ class ObjectDetectorEngine(private val context: Context) {
         val count = numDetections[0].toInt().coerceIn(0, NUM_DETECTIONS)
         val cropW = (cropX1 - cropX0).coerceAtLeast(0.05f)
         val cropH = (cropY1 - cropY0).coerceAtLeast(0.05f)
-        val confCutoff = targetRoi?.effectiveConfidence(profile) ?: profile.confidenceThreshold
-        val minBoxNorm = profile.minBoxSizePct / 100f
-        val maxBoxNorm = profile.maxBoxSizePct / 100f
-        val results = ArrayList<DetectionBox>(count)
+        val preCutoff = overrideConfidence ?: 0.18f
+        val rawCandidates = ArrayList<DetectionBox>(count)
 
         for (i in 0 until count) {
             val score = scores[0][i]
-            if (score.isNaN() || score < confCutoff) continue
+            if (score.isNaN() || score < preCutoff) continue
             val classIdx = classes[0][i].toInt() + 1
             val rawLabel = labels.getOrNull(classIdx) ?: continue
             val category = mapLabelToCategory(rawLabel) ?: continue
-
-            val allowed = targetRoi?.allowsCategory(category, profile) ?: when (category) {
-                TargetCategory.PERSON -> profile.detectPerson
-                TargetCategory.CAR -> profile.detectCar
-                TargetCategory.ANIMAL -> profile.detectAnimal
-            }
-            if (!allowed) continue
 
             val loc = locations[0][i]
             val ly0 = loc[0].coerceIn(0f, 1f)
@@ -270,14 +337,9 @@ class ObjectDetectorEngine(private val context: Context) {
             val fy0 = (cropY0 + ly0 * cropH).coerceIn(0f, 1f)
             val fx1 = (cropX0 + lx1 * cropW).coerceIn(0f, 1f)
             val fy1 = (cropY0 + ly1 * cropH).coerceIn(0f, 1f)
-            val bw = fx1 - fx0
-            val bh = fy1 - fy0
-            if (bw <= 0.008f || bh <= 0.008f) continue
-            val maxDim = max(bw, bh)
-            if (maxDim < minBoxNorm || maxDim > maxBoxNorm) continue
+            val estMeters = estimateDistanceMeters(fy1 - fy0, category)
 
-            val estMeters = estimateDistanceMeters(bh, category)
-            results.add(
+            rawCandidates.add(
                 DetectionBox(
                     category = category,
                     rawLabel = rawLabel,
@@ -291,7 +353,16 @@ class ObjectDetectorEngine(private val context: Context) {
                 )
             )
         }
-        return Pair(applyNms(results, profile.nmsIouThreshold), elapsedMs)
+
+        val finalBoxes = filterDetectionsByRoiAndThreshold(
+            candidates = rawCandidates,
+            rois = allRois,
+            profile = profile,
+            preferredRoiId = roiId,
+            overrideConfidence = overrideConfidence,
+            discoveryProbeMode = discoveryProbeMode
+        )
+        return Pair(finalBoxes, elapsedMs)
     }
 
     private fun loadModelFile(): MappedByteBuffer? {
