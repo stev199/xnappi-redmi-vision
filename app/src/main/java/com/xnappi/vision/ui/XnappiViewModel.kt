@@ -123,6 +123,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
 
     private val isAiRunning = AtomicBoolean(false)
     private val isVideoFrameRunning = AtomicBoolean(false)
+    private val isCleared = AtomicBoolean(false)
 
     private val heatmapArgbBuffer = IntArray(NativeCore.HEATMAP_W * NativeCore.HEATMAP_H)
     private var heatmapBmpA: Bitmap = Bitmap.createBitmap(NativeCore.HEATMAP_W, NativeCore.HEATMAP_H, Bitmap.Config.ARGB_8888)
@@ -695,9 +696,12 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun refreshHeatmapBitmap(palette: HeatmapPalette): Bitmap {
+    @Synchronized
+    private fun refreshHeatmapBitmap(palette: HeatmapPalette): Bitmap? {
+        if (isCleared.get() || nativeHandle == 0L) return null
         NativeCore.nativeGetHeatmapArgb(nativeHandle, palette.code, heatmapArgbBuffer)
         val target = if (useHeatmapA) heatmapBmpA else heatmapBmpB
+        if (target.isRecycled) return null
         useHeatmapA = !useHeatmapA
         target.setPixels(
             heatmapArgbBuffer,
@@ -1045,16 +1049,16 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        isCleared.set(true)
         super.onCleared()
         videoJob?.cancel()
         clipStopJob?.cancel()
         mediaCapture.stopClipRecording()
         detector.closeInterpreter()
-        heatmapBmpA.recycle()
-        heatmapBmpB.recycle()
-        if (nativeHandle != 0L) {
-            NativeCore.nativeDestroyEngine(nativeHandle)
-            nativeHandle = 0L
+        val h = nativeHandle
+        nativeHandle = 0L
+        if (h != 0L && !isVideoFrameRunning.get() && !isAiRunning.get()) {
+            NativeCore.nativeDestroyEngine(h)
         }
     }
 }
