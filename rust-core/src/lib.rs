@@ -360,20 +360,11 @@ impl MotionRoiEngine {
         let cy = (by0 + by1) * 0.5;
         let bw = (bx1 - bx0).max(0.05);
         let bh = (by1 - by0).max(0.05);
+        let aspect = disp_aspect.clamp(0.4, 2.5);
 
-        let span = (bw.max(bh) * 1.95).clamp(0.24, 1.0);
-        let mut half_w = span * 0.5;
-        let mut half_h = (span * disp_aspect) * 0.5;
-        if half_h > 0.5 {
-            let scale = 0.5 / half_h;
-            half_h = 0.5;
-            half_w *= scale;
-        }
-        if half_w > 0.5 {
-            let scale = 0.5 / half_w;
-            half_w = 0.5;
-            half_h *= scale;
-        }
+        let min_half_w = (bw * 0.72).max((bh * 0.72) / aspect).max(0.12);
+        let half_w = min_half_w.min(0.5);
+        let half_h = (half_w * aspect).max(bh * 0.62).clamp(0.12, 0.5);
 
         let mut x0 = cx - half_w;
         let mut x1 = cx + half_w;
