@@ -414,42 +414,69 @@ fun XnappiScreen(
                         .background(Color(0xE60A0D12))
                         .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
-                    // Quick feature toggles strip
+                    // Row 1: Target classes + Feed Source Switch (all visible without scrolling)
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         val profile = state.activeProfile
-                        FilterChip(
-                            selected = profile.detectPerson,
-                            onClick = { viewModel.updateActiveProfile { it.copy(detectPerson = !it.detectPerson) } },
-                            label = { Text("Person", fontSize = 11.sp) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = Color(0xFF14532D),
-                                selectedLabelColor = Color(0xFF86EFAC)
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            FilterChip(
+                                selected = profile.detectPerson,
+                                onClick = { viewModel.updateActiveProfile { it.copy(detectPerson = !it.detectPerson) } },
+                                label = { Text("Person", fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = Color(0xFF14532D),
+                                    selectedLabelColor = Color(0xFF86EFAC)
+                                )
                             )
-                        )
-                        FilterChip(
-                            selected = profile.detectCar,
-                            onClick = { viewModel.updateActiveProfile { it.copy(detectCar = !it.detectCar) } },
-                            label = { Text("Car", fontSize = 11.sp) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = Color(0xFF0C4A6E),
-                                selectedLabelColor = Color(0xFF7DD3FC)
+                            FilterChip(
+                                selected = profile.detectCar,
+                                onClick = { viewModel.updateActiveProfile { it.copy(detectCar = !it.detectCar) } },
+                                label = { Text("Car", fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = Color(0xFF0C4A6E),
+                                    selectedLabelColor = Color(0xFF7DD3FC)
+                                )
                             )
-                        )
-                        FilterChip(
-                            selected = profile.detectAnimal,
-                            onClick = { viewModel.updateActiveProfile { it.copy(detectAnimal = !it.detectAnimal) } },
-                            label = { Text("Animal", fontSize = 11.sp) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = Color(0xFF78350F),
-                                selectedLabelColor = Color(0xFFFDE68A)
+                            FilterChip(
+                                selected = profile.detectAnimal,
+                                onClick = { viewModel.updateActiveProfile { it.copy(detectAnimal = !it.detectAnimal) } },
+                                label = { Text("Animal", fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = Color(0xFF78350F),
+                                    selectedLabelColor = Color(0xFFFDE68A)
+                                )
                             )
-                        )
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                val next = if (state.feedSource == FeedSource.CAMERA) FeedSource.VIDEO_TEST else FeedSource.CAMERA
+                                viewModel.switchFeedSource(next)
+                            },
+                            modifier = Modifier.testTag("btn_switch_source")
+                        ) {
+                            Icon(
+                                if (state.feedSource == FeedSource.CAMERA) Icons.Default.PlayArrow else Icons.Default.Videocam,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text(
+                                if (state.feedSource == FeedSource.CAMERA) "Video" else "Cam",
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+
+                    // Row 2: Heat + Tripwire + Auto Night Boost quick chips
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         FilterChip(
                             selected = state.heatmapEnabled,
                             onClick = { viewModel.toggleHeatmap() },
@@ -474,24 +501,15 @@ fun XnappiScreen(
                                 selectedLabelColor = Color(0xFFFDA4AF)
                             )
                         )
-                        OutlinedButton(
-                            onClick = {
-                                val next = if (state.feedSource == FeedSource.CAMERA) FeedSource.VIDEO_TEST else FeedSource.CAMERA
-                                viewModel.switchFeedSource(next)
-                            },
-                            modifier = Modifier.testTag("btn_switch_source")
-                        ) {
-                            Icon(
-                                if (state.feedSource == FeedSource.CAMERA) Icons.Default.PlayArrow else Icons.Default.Videocam,
-                                contentDescription = null,
-                                modifier = Modifier.size(15.dp)
+                        FilterChip(
+                            selected = state.activeProfile.autoNightBoost,
+                            onClick = { viewModel.updateActiveProfile { it.copy(autoNightBoost = !it.autoNightBoost) } },
+                            label = { Text("Night Boost", fontSize = 11.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Color(0xFF312E81),
+                                selectedLabelColor = Color(0xFFC7D2FE)
                             )
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                if (state.feedSource == FeedSource.CAMERA) "Video Test" else "Live Cam",
-                                fontSize = 11.sp
-                            )
-                        }
+                        )
                     }
 
                     if (state.feedSource == FeedSource.VIDEO_TEST) {
