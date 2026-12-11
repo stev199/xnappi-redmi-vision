@@ -36,6 +36,22 @@ enum class TripwireDirection(val label: String) {
     B_TO_A("B -> A")
 }
 
+enum class SaveLocationMode(val label: String, val subtitle: String) {
+    PUBLIC_GALLERY("Pictures & Movies", "Pictures/CamShield & Movies/CamShield"),
+    DCIM_CAMERA("DCIM / Camera", "DCIM/CamShield"),
+    APP_PRIVATE("App Private Folder", "Private storage (hidden from Gallery)"),
+    CUSTOM_FOLDER("Custom Folder", "Choose any device or SD folder")
+}
+
+data class BackendBenchmarkResult(
+    val mode: AcceleratorMode,
+    val avgMs: Float,
+    val maxFps: Int,
+    val supported: Boolean,
+    val note: String,
+    val isSelected: Boolean = false
+)
+
 data class RoiConfig(
     val id: Int,
     val name: String,
@@ -209,7 +225,8 @@ data class ChipsetInfo(
     val thermalStatusLabel: String,
     val activeDelegate: AcceleratorMode,
     val rustAbi: String,
-    val benchmarkSummary: String = ""
+    val benchmarkSummary: String = "",
+    val benchmarkResults: List<BackendBenchmarkResult> = emptyList()
 )
 
 data class SystemTelemetry(
@@ -248,5 +265,8 @@ data class PushSettings(
     val jpegQuality: Int = 85,
     val quietHoursEnabled: Boolean = false,
     val quietStartHour: Int = 23,
-    val quietEndHour: Int = 7
+    val quietEndHour: Int = 7,
+    val saveLocationMode: SaveLocationMode = SaveLocationMode.PUBLIC_GALLERY,
+    val customFolderUri: String = "",
+    val customFolderLabel: String = ""
 )

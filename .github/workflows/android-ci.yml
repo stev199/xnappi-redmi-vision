@@ -1,4 +1,4 @@
-name: Xnappi Android (Kotlin + Rust) Fast Build & Optional Emulator
+name: CamShield Android (Kotlin + Rust) Fast Build & Optional Emulator
 
 on:
   push:
@@ -88,8 +88,8 @@ jobs:
           XNAPPI_KEY_ALIAS=xnappi \
           XNAPPI_KEY_PASS=xnappi2026 \
           ./gradlew assembleRelease assembleDebug --no-daemon
-          cp app/build/outputs/apk/release/app-release.apk /tmp/xnappi-redmi-note10pro-v1.0.0.apk
-          ls -lh /tmp/xnappi-redmi-note10pro-v1.0.0.apk
+          cp app/build/outputs/apk/release/app-release.apk /tmp/camshield-redmi-note10pro-v1.0.0.apk
+          ls -lh /tmp/camshield-redmi-note10pro-v1.0.0.apk
 
       - name: Enable KVM for Android Emulator (Manual Opt-In Only)
         if: github.event_name == 'workflow_dispatch' && inputs.run_emulator == true
@@ -114,16 +114,16 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: xnappi-apk
-          path: /tmp/xnappi-redmi-note10pro-v1.0.0.apk
+          name: camshield-apk
+          path: /tmp/camshield-redmi-note10pro-v1.0.0.apk
 
       - name: Publish GitHub Release with Downloadable APK
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.${{ github.run_number }}
-          name: Xnappi v1.0.${{ github.run_number }} (Redmi Note 10 Pro · Kotlin + Rust)
+          name: CamShield v1.0.${{ github.run_number }} (Redmi Note 10 Pro · Kotlin + Rust)
           body: |
             Fast verified build (`cargo test` + NDK `arm64-v8a` & `x86_64` + JVM unit tests + signed release APK).
             - Target: Redmi Note 10 Pro (Snapdragon 732G / Adreno 618, `arm64-v8a`) + `x86_64`
             - Pipeline: Rust NDK AE-compensated Stage-1 motion + strict ROI/confidence/motion gate + Full-config place auto-calibration
-          files: /tmp/xnappi-redmi-note10pro-v1.0.0.apk
+          files: /tmp/camshield-redmi-note10pro-v1.0.0.apk

@@ -25,7 +25,7 @@ class PushAlertManager(private val context: Context) {
 
     companion object {
         private const val CHANNEL_ID = "xnappi_motion_alerts"
-        private const val CHANNEL_NAME = "Xnappi Motion & Target Alerts"
+        private const val CHANNEL_NAME = "CamShield Motion & Target Alerts"
     }
 
     init {
@@ -130,14 +130,14 @@ class PushAlertManager(private val context: Context) {
                 connectTimeout = 5000
                 readTimeout = 5000
                 doOutput = true
-                setRequestProperty("Title", "Xnappi: ${box.category.label} in $roiName")
+                setRequestProperty("Title", "CamShield: ${box.category.label} in $roiName")
                 setRequestProperty(
                     "X-Message",
                     "${box.rawLabel} (${(box.confidence * 100).toInt()}%) ~${box.estimatedMeters}m"
                 )
                 setRequestProperty("Priority", "high")
                 setRequestProperty("Tags", "rotating_light,camera")
-                setRequestProperty("Filename", "xnappi_alert.jpg")
+                setRequestProperty("Filename", "camshield_alert.jpg")
             }
             if (jpegBytes != null && jpegBytes.isNotEmpty()) {
                 conn.outputStream.use { it.write(jpegBytes) }
@@ -151,7 +151,7 @@ class PushAlertManager(private val context: Context) {
     private fun sendWebhookJson(url: String, box: DetectionBox, roiName: String) {
         try {
             val payload = JSONObject().apply {
-                put("app", "Xnappi")
+                put("app", "CamShield")
                 put("category", box.category.name)
                 put("label", box.rawLabel)
                 put("confidence", box.confidence)

@@ -10,6 +10,7 @@ import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import com.xnappi.vision.model.AcceleratorMode
+import com.xnappi.vision.model.BackendBenchmarkResult
 import com.xnappi.vision.model.ChipsetInfo
 import com.xnappi.vision.model.SystemTelemetry
 import com.xnappi.vision.nativecore.NativeCore
@@ -29,12 +30,16 @@ class ChipsetProfiler(private val context: Context) {
     private var avgInferenceMs = 0f
     private var sampleCount = 0
     private var benchmarkSummary = ""
+    private var benchmarkResults: List<BackendBenchmarkResult> = emptyList()
 
     private var prevCpuTimeMs = 0L
     private var prevWallTimeMs = 0L
 
-    fun updateBenchmarkSummary(summary: String) {
+    fun updateBenchmarkSummary(summary: String, results: List<BackendBenchmarkResult> = emptyList()) {
         benchmarkSummary = summary
+        if (results.isNotEmpty()) {
+            benchmarkResults = results
+        }
     }
 
     fun detectChipset(activeDelegate: AcceleratorMode): ChipsetInfo {
@@ -74,7 +79,8 @@ class ChipsetProfiler(private val context: Context) {
             thermalStatusLabel = readThermalLabel(),
             activeDelegate = activeDelegate,
             rustAbi = abiInfo,
-            benchmarkSummary = benchmarkSummary
+            benchmarkSummary = benchmarkSummary,
+            benchmarkResults = benchmarkResults
         )
     }
 

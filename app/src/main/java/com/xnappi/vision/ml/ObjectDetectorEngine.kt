@@ -3,12 +3,14 @@ package com.xnappi.vision.ml
 import android.content.Context
 import android.os.SystemClock
 import com.xnappi.vision.model.AcceleratorMode
+import com.xnappi.vision.model.BackendBenchmarkResult
 import com.xnappi.vision.model.DetectionBox
 import com.xnappi.vision.model.RoiConfig
 import com.xnappi.vision.model.SensitivityProfile
 import com.xnappi.vision.model.TargetCategory
 import org.tensorflow.lite.Delegate
 import org.tensorflow.lite.Interpreter
+import org.tensorflow.lite.gpu.CompatibilityList
 import org.tensorflow.lite.gpu.GpuDelegate
 import org.tensorflow.lite.nnapi.NnApiDelegate
 import java.io.FileInputStream
@@ -168,40 +170,83 @@ class ObjectDetectorEngine(private val context: Context) {
 
     @Synchronized
     fun benchmarkAndSelectFastest(requested: AcceleratorMode): Pair<AcceleratorMode, String> {
+        val (chosen, summary, _) = benchmarkAndSelectDetailed(requested)
+        return Pair(chosen, summary)
+    }
+
+    @Synchronized
+    fun benchmarkAndSelectDetailed(requested: AcceleratorMode): Triple<AcceleratorMode, String, List<BackendBenchmarkResult>> {
         if (labels.isEmpty()) {
             labels = loadLabels()
         }
-        if (requested != AcceleratorMode.AUTO) {
-            val chosen = init(requested)
-            val ms = runWarmupBenchmark()
-            val label = if (ms > 0f) "Manual: ${chosen.label} (${ms.toInt()}ms)" else "Manual: ${chosen.label}"
-            return Pair(chosen, label)
-        }
-
         val candidates = listOf(AcceleratorMode.CPU, AcceleratorMode.NNAPI, AcceleratorMode.GPU)
-        val timings = LinkedHashMap<AcceleratorMode, Float>()
+        val rawResults = ArrayList<BackendBenchmarkResult>(candidates.size)
 
         for (cand in candidates) {
-            val actual = init(cand)
-            if (actual != cand && timings.containsKey(actual)) continue
-            val ms = runWarmupBenchmark()
-            if (ms > 0f) {
-                val existing = timings[actual]
-                if (existing == null || ms < existing) {
-                    timings[actual] = ms
+            val (actual, statusNote) = initWithReason(cand, forceReinit = true)
+            if (actual != cand) {
+                rawResults.add(
+                    BackendBenchmarkResult(
+                        mode = cand,
+                        avgMs = -1f,
+                        maxFps = 0,
+                        supported = false,
+                        note = statusNote,
+                        isSelected = false
+                    )
+                )
+            } else {
+                val ms = runWarmupBenchmark()
+                if (ms > 0f) {
+                    val maxFps = (1000f / ms).roundToInt().coerceIn(1, 240)
+                    rawResults.add(
+                        BackendBenchmarkResult(
+                            mode = cand,
+                            avgMs = ms,
+                            maxFps = maxFps,
+                            supported = true,
+                            note = statusNote,
+                            isSelected = false
+                        )
+                    )
+                } else {
+                    rawResults.add(
+                        BackendBenchmarkResult(
+                            mode = cand,
+                            avgMs = -1f,
+                            maxFps = 0,
+                            supported = false,
+                            note = "Benchmark failed",
+                            isSelected = false
+                        )
+                    )
                 }
             }
         }
 
-        val winner = timings.minByOrNull { it.value }?.key ?: AcceleratorMode.CPU
-        val chosen = init(winner)
-        val summary = timings.entries.joinToString(" · ") { "${it.key.label}: ${it.value.toInt()}ms" }
-        return Pair(chosen, summary)
+        val winner = if (requested != AcceleratorMode.AUTO) {
+            val reqOk = rawResults.firstOrNull { it.mode == requested && it.supported }
+            reqOk?.mode ?: rawResults.filter { it.supported }.minByOrNull { it.avgMs }?.mode ?: AcceleratorMode.CPU
+        } else {
+            rawResults.filter { it.supported }.minByOrNull { it.avgMs }?.mode ?: AcceleratorMode.CPU
+        }
+
+        val chosen = initWithReason(winner, forceReinit = true).first
+        val finalResults = rawResults.map { it.copy(isSelected = it.mode == chosen) }
+        val summary = finalResults.joinToString(" · ") { res ->
+            if (res.supported) "${res.mode.label}: ${res.avgMs.toInt()}ms" else "${res.mode.label}: N/A"
+        }
+        return Triple(chosen, summary, finalResults)
     }
 
     private fun runWarmupBenchmark(): Float {
         val interp = interpreter ?: return -1f
         return try {
+            workerRgbBuffer.rewind()
+            // Populate deterministic non-zero gradient bytes so delegates execute full quantized graph
+            for (i in 0 until INPUT_SIZE * INPUT_SIZE * 3) {
+                workerRgbBuffer.put(((i * 37) and 0xFF).toByte())
+            }
             workerRgbBuffer.rewind()
             val inputs = arrayOf<Any>(workerRgbBuffer)
             val outputs = HashMap<Int, Any>(4).apply {
@@ -210,54 +255,79 @@ class ObjectDetectorEngine(private val context: Context) {
                 put(2, scores)
                 put(3, numDetections)
             }
-            interp.runForMultipleInputsOutputs(inputs, outputs)
+            // 2 warmup runs (JIT / OpenCL shader compilation / Hexagon DSP cache warm)
+            repeat(2) {
+                workerRgbBuffer.rewind()
+                interp.runForMultipleInputsOutputs(inputs, outputs)
+            }
             if (numDetections[0].isNaN()) return -1f
             var totalMs = 0f
-            repeat(2) {
+            val runs = 4
+            repeat(runs) {
                 workerRgbBuffer.rewind()
                 val t0 = SystemClock.elapsedRealtimeNanos()
                 interp.runForMultipleInputsOutputs(inputs, outputs)
                 totalMs += (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
             }
-            totalMs / 2f
+            totalMs / runs.toFloat()
         } catch (_: Throwable) {
             -1f
         }
     }
 
     @Synchronized
-    fun init(requestedBackend: AcceleratorMode): AcceleratorMode {
+    fun init(requestedBackend: AcceleratorMode): AcceleratorMode =
+        initWithReason(requestedBackend, forceReinit = false).first
+
+    @Synchronized
+    private fun initWithReason(requestedBackend: AcceleratorMode, forceReinit: Boolean): Pair<AcceleratorMode, String> {
         if (labels.isEmpty()) {
             labels = loadLabels()
         }
-        if (interpreter != null && currentBackend == requestedBackend) {
-            return currentBackend
+        if (!forceReinit && interpreter != null && currentBackend == requestedBackend) {
+            return Pair(currentBackend, "Cached")
         }
         closeInterpreter()
 
-        val modelBuffer = loadModelFile() ?: return AcceleratorMode.CPU
+        val modelBuffer = loadModelFile() ?: return Pair(AcceleratorMode.CPU, "Model missing")
         val options = Interpreter.Options().apply {
             setNumThreads(4)
             setUseXNNPACK(true)
         }
         var chosen = AcceleratorMode.CPU
+        var note = "4-thread XNNPACK INT8"
 
         try {
             when (requestedBackend) {
                 AcceleratorMode.GPU -> {
-                    val gpu = GpuDelegate()
+                    val compat = try { CompatibilityList() } catch (_: Throwable) { null }
+                    if (compat != null && !compat.isDelegateSupportedOnThisDevice) {
+                        throw IllegalStateException("GPU delegate unsupported on device")
+                    }
+                    val gpuOpts = GpuDelegate.Options().apply {
+                        setPrecisionLossAllowed(true)
+                        setInferencePreference(GpuDelegate.Options.INFERENCE_PREFERENCE_SUSTAINED_SPEED)
+                    }
+                    val gpu = GpuDelegate(gpuOpts)
                     options.addDelegate(gpu)
                     activeDelegate = gpu
                     chosen = AcceleratorMode.GPU
+                    note = "Adreno OpenCL/GL FP16"
                 }
                 AcceleratorMode.NNAPI -> {
-                    val nnapi = NnApiDelegate()
+                    val nnOpts = NnApiDelegate.Options().apply {
+                        setExecutionPreference(NnApiDelegate.Options.EXECUTION_PREFERENCE_SUSTAINED_SPEED)
+                        setUseNnapiCpu(false)
+                    }
+                    val nnapi = NnApiDelegate(nnOpts)
                     options.addDelegate(nnapi)
                     activeDelegate = nnapi
                     chosen = AcceleratorMode.NNAPI
+                    note = "Hexagon DSP / NNAPI"
                 }
                 AcceleratorMode.CPU, AcceleratorMode.AUTO -> {
                     chosen = AcceleratorMode.CPU
+                    note = "4-thread XNNPACK INT8"
                 }
             }
             interpreter = Interpreter(modelBuffer, options)
@@ -270,8 +340,9 @@ class ObjectDetectorEngine(private val context: Context) {
             }
             interpreter = Interpreter(modelBuffer, cpuOptions)
             currentBackend = AcceleratorMode.CPU
+            note = "Hardware delegate unavailable (CPU fallback)"
         }
-        return currentBackend
+        return Pair(currentBackend, note)
     }
 
     fun snapshotRgbBufferIntoWorker() {

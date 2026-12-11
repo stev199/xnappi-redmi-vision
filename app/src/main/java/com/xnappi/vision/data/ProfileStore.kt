@@ -5,20 +5,26 @@ import android.content.SharedPreferences
 import com.xnappi.vision.model.AcceleratorMode
 import com.xnappi.vision.model.AnalysisResolution
 import com.xnappi.vision.model.DetectionEvent
+import com.xnappi.vision.model.FeedSource
 import com.xnappi.vision.model.HeatmapPalette
 import com.xnappi.vision.model.PushSettings
 import com.xnappi.vision.model.RoiConfig
+import com.xnappi.vision.model.SaveLocationMode
 import com.xnappi.vision.model.SensitivityProfile
 import com.xnappi.vision.model.TargetCategory
 import com.xnappi.vision.model.TripwireDirection
 import com.xnappi.vision.model.TripwireLine
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
 
 class ProfileStore(context: Context) {
 
     private val prefs: SharedPreferences =
         context.getSharedPreferences("xnappi_prefs_v1", Context.MODE_PRIVATE)
+    private val commitExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "CamShieldPrefsCommit").apply { isDaemon = true }
+    }
 
     companion object {
         private const val KEY_SCHEMA_VERSION = "prefs_schema_version"
@@ -33,17 +39,41 @@ class ProfileStore(context: Context) {
         private const val KEY_ACCEL_MODE = "accel_mode"
         private const val KEY_PUSH_SETTINGS = "push_settings_json"
         private const val KEY_EVENTS = "events_json"
+        private const val KEY_ARMED = "ui_armed"
+        private const val KEY_SHOW_TRAILS = "ui_show_trails"
+        private const val KEY_DIGITAL_ZOOM = "ui_digital_zoom"
+        private const val KEY_SELECTED_ROI_ID = "ui_selected_roi_id"
+        private const val KEY_FEED_SOURCE = "ui_feed_source"
+        private const val KEY_VIDEO_URI = "ui_video_uri"
     }
 
     init {
         migrateSchemaIfNeeded()
     }
 
+    private fun writeEdit(block: SharedPreferences.Editor.() -> Unit) {
+        val editor = prefs.edit()
+        editor.block()
+        // Immediate background synchronous commit ensures MIUI/Android app-kill never drops edits
+        commitExecutor.execute {
+            try {
+                editor.commit()
+            } catch (_: Throwable) {}
+        }
+    }
+
+    fun flushBlocking() {
+        try {
+            commitExecutor.submit {
+                prefs.edit().commit()
+            }.get()
+        } catch (_: Throwable) {}
+    }
+
     private fun migrateSchemaIfNeeded() {
         val ver = prefs.getInt(KEY_SCHEMA_VERSION, 1)
         if (ver >= CURRENT_SCHEMA_VERSION) return
 
-        // Upgrade legacy phantom-prone 0.28/0.30 defaults cleanly without wiping user zones/alerts
         val rois = loadRoisInternal()
         if (rois.isNotEmpty()) {
             val migratedRois = rois.map { r ->
@@ -71,7 +101,7 @@ class ProfileStore(context: Context) {
                 )
             }
         }
-        prefs.edit().putInt(KEY_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION).apply()
+        prefs.edit().putInt(KEY_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION).commit()
     }
 
     fun loadRois(): List<RoiConfig> = loadRoisInternal()
@@ -174,7 +204,7 @@ class ProfileStore(context: Context) {
                 put("cooldownSec", r.cooldownSec)
             })
         }
-        prefs.edit().putString(KEY_ROIS, arr.toString()).apply()
+        writeEdit { putString(KEY_ROIS, arr.toString()) }
     }
 
     fun loadTripwire(): TripwireLine {
@@ -211,11 +241,41 @@ class ProfileStore(context: Context) {
             put("crossingCount", t.crossingCount)
             put("direction", t.direction.name)
         }
-        prefs.edit().putString(KEY_TRIPWIRE, o.toString()).apply()
+        writeEdit { putString(KEY_TRIPWIRE, o.toString()) }
     }
 
+    fun loadArmed(): Boolean = prefs.getBoolean(KEY_ARMED, true)
+    fun saveArmed(v: Boolean) = writeEdit { putBoolean(KEY_ARMED, v) }
+
+    fun loadShowTrails(): Boolean = prefs.getBoolean(KEY_SHOW_TRAILS, true)
+    fun saveShowTrails(v: Boolean) = writeEdit { putBoolean(KEY_SHOW_TRAILS, v) }
+
+    fun loadDigitalZoom(): Float = prefs.getFloat(KEY_DIGITAL_ZOOM, 1.0f).coerceIn(1.0f, 4.0f)
+    fun saveDigitalZoom(z: Float) = writeEdit { putFloat(KEY_DIGITAL_ZOOM, z.coerceIn(1.0f, 4.0f)) }
+
+    fun loadSelectedRoiId(): Int? {
+        val id = prefs.getInt(KEY_SELECTED_ROI_ID, -1)
+        return if (id >= 0) id else null
+    }
+
+    fun saveSelectedRoiId(id: Int?) = writeEdit { putInt(KEY_SELECTED_ROI_ID, id ?: -1) }
+
+    fun loadFeedSource(): FeedSource {
+        val name = prefs.getString(KEY_FEED_SOURCE, FeedSource.CAMERA.name) ?: FeedSource.CAMERA.name
+        return try {
+            FeedSource.valueOf(name)
+        } catch (_: Throwable) {
+            FeedSource.CAMERA
+        }
+    }
+
+    fun saveFeedSource(src: FeedSource) = writeEdit { putString(KEY_FEED_SOURCE, src.name) }
+
+    fun loadSelectedVideoUri(): String? = prefs.getString(KEY_VIDEO_URI, null)?.ifBlank { null }
+    fun saveSelectedVideoUri(uri: String?) = writeEdit { putString(KEY_VIDEO_URI, uri ?: "") }
+
     fun loadHeatmapEnabled(): Boolean = prefs.getBoolean(KEY_HEATMAP_ENABLED, true)
-    fun saveHeatmapEnabled(v: Boolean) = prefs.edit().putBoolean(KEY_HEATMAP_ENABLED, v).apply()
+    fun saveHeatmapEnabled(v: Boolean) = writeEdit { putBoolean(KEY_HEATMAP_ENABLED, v) }
 
     fun loadHeatmapPalette(): HeatmapPalette {
         val name = prefs.getString(KEY_HEATMAP_PALETTE, HeatmapPalette.THERMAL.name) ?: HeatmapPalette.THERMAL.name
@@ -226,9 +286,9 @@ class ProfileStore(context: Context) {
         }
     }
 
-    fun saveHeatmapPalette(p: HeatmapPalette) = prefs.edit().putString(KEY_HEATMAP_PALETTE, p.name).apply()
+    fun saveHeatmapPalette(p: HeatmapPalette) = writeEdit { putString(KEY_HEATMAP_PALETTE, p.name) }
     fun loadHeatmapAlpha(): Float = prefs.getFloat(KEY_HEATMAP_ALPHA, 0.72f).coerceIn(0.15f, 1.0f)
-    fun saveHeatmapAlpha(a: Float) = prefs.edit().putFloat(KEY_HEATMAP_ALPHA, a).apply()
+    fun saveHeatmapAlpha(a: Float) = writeEdit { putFloat(KEY_HEATMAP_ALPHA, a) }
 
     fun loadCameraProfile(): SensitivityProfile = loadProfile(KEY_CAMERA_PROFILE)
     fun saveCameraProfile(profile: SensitivityProfile) = saveProfile(KEY_CAMERA_PROFILE, profile)
@@ -299,7 +359,7 @@ class ProfileStore(context: Context) {
             put("detectionHoldMs", p.detectionHoldMs)
             put("calibratedFrom", p.calibratedFrom)
         }
-        prefs.edit().putString(key, o.toString()).apply()
+        writeEdit { putString(key, o.toString()) }
     }
 
     fun loadAcceleratorMode(): AcceleratorMode {
@@ -312,13 +372,19 @@ class ProfileStore(context: Context) {
     }
 
     fun saveAcceleratorMode(mode: AcceleratorMode) {
-        prefs.edit().putString(KEY_ACCEL_MODE, mode.name).apply()
+        writeEdit { putString(KEY_ACCEL_MODE, mode.name) }
     }
 
     fun loadPushSettings(): PushSettings {
         val raw = prefs.getString(KEY_PUSH_SETTINGS, null) ?: return PushSettings()
         return try {
             val o = JSONObject(raw)
+            val locName = o.optString("saveLocationMode", SaveLocationMode.PUBLIC_GALLERY.name)
+            val locMode = try {
+                SaveLocationMode.valueOf(locName)
+            } catch (_: Throwable) {
+                SaveLocationMode.PUBLIC_GALLERY
+            }
             PushSettings(
                 localNotificationsEnabled = o.optBoolean("localNotificationsEnabled", true),
                 remoteNtfyTopic = o.optString("remoteNtfyTopic", ""),
@@ -331,7 +397,10 @@ class ProfileStore(context: Context) {
                 jpegQuality = o.optInt("jpegQuality", 85).coerceIn(55, 100),
                 quietHoursEnabled = o.optBoolean("quietHoursEnabled", false),
                 quietStartHour = o.optInt("quietStartHour", 23).coerceIn(0, 23),
-                quietEndHour = o.optInt("quietEndHour", 7).coerceIn(0, 23)
+                quietEndHour = o.optInt("quietEndHour", 7).coerceIn(0, 23),
+                saveLocationMode = locMode,
+                customFolderUri = o.optString("customFolderUri", ""),
+                customFolderLabel = o.optString("customFolderLabel", "")
             )
         } catch (_: Throwable) {
             PushSettings()
@@ -352,8 +421,11 @@ class ProfileStore(context: Context) {
             put("quietHoursEnabled", s.quietHoursEnabled)
             put("quietStartHour", s.quietStartHour)
             put("quietEndHour", s.quietEndHour)
+            put("saveLocationMode", s.saveLocationMode.name)
+            put("customFolderUri", s.customFolderUri)
+            put("customFolderLabel", s.customFolderLabel)
         }
-        prefs.edit().putString(KEY_PUSH_SETTINGS, o.toString()).apply()
+        writeEdit { putString(KEY_PUSH_SETTINGS, o.toString()) }
     }
 
     fun loadEvents(): List<DetectionEvent> {
@@ -400,6 +472,6 @@ class ProfileStore(context: Context) {
                 put("videoUri", e.videoUri ?: "")
             })
         }
-        prefs.edit().putString(KEY_EVENTS, arr.toString()).apply()
+        writeEdit { putString(KEY_EVENTS, arr.toString()) }
     }
 }

@@ -17,12 +17,17 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(
                 colorScheme = darkColorScheme(
                     primary = Color(0xFF38BDF8),
-                    background = Color(0xFF0A0D12),
-                    surface = Color(0xFF111827)
+                    background = Color(0xFF04060A),
+                    surface = Color(0xFF0E1522)
                 )
             ) {
                 XnappiScreen(viewModel = viewModel)
             }
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        viewModel.flushSettingsToDisk()
     }
 }

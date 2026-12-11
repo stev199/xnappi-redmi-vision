@@ -26,6 +26,7 @@ import com.xnappi.vision.model.HeatmapPalette
 import com.xnappi.vision.model.MotionAnalysis
 import com.xnappi.vision.model.PushSettings
 import com.xnappi.vision.model.RoiConfig
+import com.xnappi.vision.model.SaveLocationMode
 import com.xnappi.vision.model.SensitivityProfile
 import com.xnappi.vision.model.SystemTelemetry
 import com.xnappi.vision.model.TargetCategory
@@ -413,16 +414,25 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
 
     private val roiPalette = longArrayOf(0xFF38BDF8, 0xFFF59E0B, 0xFF34D399, 0xFFF472B6, 0xFFA78BFA)
 
+    private val initialVideoUri = store.loadSelectedVideoUri()?.let {
+        try { Uri.parse(it) } catch (_: Throwable) { null }
+    }
     private val _uiState = MutableStateFlow(
         XnappiUiState(
+            isArmed = store.loadArmed(),
+            feedSource = store.loadFeedSource(),
+            selectedVideoUri = initialVideoUri,
             heatmapEnabled = store.loadHeatmapEnabled(),
             heatmapPalette = store.loadHeatmapPalette(),
             heatmapAlpha = store.loadHeatmapAlpha(),
             rois = store.loadRois(),
+            selectedRoiId = store.loadSelectedRoiId(),
             tripwire = store.loadTripwire(),
+            showTrails = store.loadShowTrails(),
             cameraProfile = store.loadCameraProfile(),
             videoProfile = store.loadVideoProfile(),
             requestedAccelerator = store.loadAcceleratorMode(),
+            digitalZoomRatio = store.loadDigitalZoom(),
             pushSettings = store.loadPushSettings(),
             events = store.loadEvents()
         )
@@ -438,13 +448,16 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             } catch (_: Throwable) {
                 0L
             }
-            val (winner, summary) = detector.benchmarkAndSelectFastest(_uiState.value.requestedAccelerator)
+            val (winner, summary, details) = detector.benchmarkAndSelectDetailed(_uiState.value.requestedAccelerator)
             fastestBenchmarkedBackend = winner
             activeBackend = winner
-            profiler.updateBenchmarkSummary(summary)
+            profiler.updateBenchmarkSummary(summary, details)
             _uiState.update {
                 it.copy(chipsetInfo = profiler.detectChipset(activeBackend))
             }
+        }
+        if (_uiState.value.feedSource == FeedSource.VIDEO_TEST) {
+            startVideoTestLoop(_uiState.value.selectedVideoUri)
         }
 
         telemetryJob = viewModelScope.launch(Dispatchers.Default) {
@@ -478,7 +491,9 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleArmed() {
-        _uiState.update { it.copy(isArmed = !it.isArmed, detections = emptyList()) }
+        val next = !_uiState.value.isArmed
+        store.saveArmed(next)
+        _uiState.update { it.copy(isArmed = next, detections = emptyList()) }
     }
 
     fun toggleTorch() {
@@ -503,7 +518,9 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleShowTrails() {
-        _uiState.update { it.copy(showTrails = !it.showTrails) }
+        val next = !_uiState.value.showTrails
+        store.saveShowTrails(next)
+        _uiState.update { it.copy(showTrails = next) }
     }
 
     fun toggleTripwire() {
@@ -555,6 +572,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectRoi(id: Int?) {
+        store.saveSelectedRoiId(id)
         _uiState.update { it.copy(selectedRoiId = id) }
     }
 
@@ -721,7 +739,16 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleFrontCamera() {
-        updateActiveProfile { it.copy(useFrontCamera = !it.useFrontCamera) }
+        val willBeFront = !_uiState.value.cameraProfile.useFrontCamera
+        val nextCam = _uiState.value.cameraProfile.copy(useFrontCamera = willBeFront)
+        store.saveCameraProfile(nextCam)
+        _uiState.update {
+            it.copy(
+                cameraProfile = nextCam,
+                torchEnabled = if (willBeFront) false else it.torchEnabled,
+                statusMessage = if (willBeFront) "Switched to Front Camera" else "Switched to Rear 50m Camera"
+            )
+        }
     }
 
     fun setExposureEv(ev: Int) {
@@ -731,22 +758,30 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     fun setAcceleratorMode(mode: AcceleratorMode) {
         store.saveAcceleratorMode(mode)
         _uiState.update { it.copy(requestedAccelerator = mode) }
+        runComputeBenchmark(mode)
+    }
+
+    fun runComputeBenchmark(mode: AcceleratorMode = _uiState.value.requestedAccelerator) {
         viewModelScope.launch(tfliteDispatcher) {
-            val (winner, summary) = detector.benchmarkAndSelectFastest(mode)
+            val (winner, summary, details) = detector.benchmarkAndSelectDetailed(mode)
             fastestBenchmarkedBackend = winner
             activeBackend = winner
-            profiler.updateBenchmarkSummary(summary)
+            profiler.updateBenchmarkSummary(summary, details)
+            val winResult = details.firstOrNull { it.isSelected }
+            val msTxt = if (winResult != null && winResult.supported) "${winResult.avgMs.toInt()}ms" else ""
             _uiState.update {
                 it.copy(
                     chipsetInfo = profiler.detectChipset(activeBackend),
-                    statusMessage = "Accelerator: ${activeBackend.label}"
+                    statusMessage = "Selected ${activeBackend.label} $msTxt"
                 )
             }
         }
     }
 
     fun setDigitalZoomRatio(zoom: Float) {
-        _uiState.update { it.copy(digitalZoomRatio = zoom.coerceIn(1.0f, 4.0f)) }
+        val z = zoom.coerceIn(1.0f, 4.0f)
+        store.saveDigitalZoom(z)
+        _uiState.update { it.copy(digitalZoomRatio = z) }
     }
 
     fun updatePushSettings(transform: (PushSettings) -> PushSettings) {
@@ -793,12 +828,73 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(statusMessage = "Wait for a frame to capture snapshot") }
             return
         }
+        val state = _uiState.value
         val bmp = Bitmap.createBitmap(snapCopy, w, h, Bitmap.Config.ARGB_8888)
-        val annotated = mediaCapture.renderAnnotatedSnapshot(bmp, _uiState.value.detections, _uiState.value.rois)
-        val uri = mediaCapture.saveSnapshotToGallery(annotated, "manual", _uiState.value.pushSettings.jpegQuality)?.toString()
-        _uiState.update {
-            it.copy(statusMessage = if (uri != null) "Snapshot saved to Pictures/Xnappi" else "Snapshot failed")
+        val annotated = mediaCapture.renderAnnotatedSnapshot(bmp, state.detections, state.rois)
+        val uri = mediaCapture.saveSnapshotToLocation(annotated, "manual", state.pushSettings)?.toString()
+        if (uri != null) {
+            val now = System.currentTimeMillis()
+            val topBox = state.detections.maxByOrNull { it.confidence }
+            val manualEvent = DetectionEvent(
+                id = now,
+                timestampMs = now,
+                category = topBox?.category ?: TargetCategory.PERSON,
+                rawLabel = topBox?.rawLabel ?: "Manual Capture",
+                confidence = topBox?.confidence ?: 1.0f,
+                roiName = "Snapshot",
+                estimatedMeters = topBox?.estimatedMeters ?: 10,
+                source = if (state.feedSource == FeedSource.CAMERA) "Camera Snap" else "Video Snap",
+                imageUri = uri
+            )
+            _uiState.update { s ->
+                val updated = (listOf(manualEvent) + s.events).take(80)
+                store.saveEvents(updated)
+                s.copy(
+                    events = updated,
+                    statusMessage = "Snapshot saved (${s.pushSettings.saveLocationMode.label})"
+                )
+            }
+        } else {
+            _uiState.update { it.copy(statusMessage = "Snapshot save failed") }
         }
+    }
+
+    fun setSaveLocationMode(mode: SaveLocationMode) {
+        updatePushSettings { it.copy(saveLocationMode = mode) }
+    }
+
+    fun setCustomSaveFolder(treeUri: Uri, label: String) {
+        updatePushSettings {
+            it.copy(
+                saveLocationMode = SaveLocationMode.CUSTOM_FOLDER,
+                customFolderUri = treeUri.toString(),
+                customFolderLabel = label
+            )
+        }
+        _uiState.update { it.copy(statusMessage = "Save folder set to $label") }
+    }
+
+    fun deleteEvent(eventId: Long) {
+        _uiState.update { s ->
+            val updated = s.events.filterNot { it.id == eventId }
+            store.saveEvents(updated)
+            s.copy(events = updated)
+        }
+    }
+
+    fun loadEventThumbnail(uriStr: String?, isVideo: Boolean): Bitmap? {
+        return if (isVideo) {
+            mediaCapture.loadVideoThumbnail(uriStr)
+        } else {
+            mediaCapture.loadBitmapFromUri(uriStr, maxDim = 480)
+        }
+    }
+
+    fun loadFullEventBitmap(uriStr: String?): Bitmap? =
+        mediaCapture.loadBitmapFromUri(uriStr, maxDim = 1600)
+
+    fun flushSettingsToDisk() {
+        store.flushBlocking()
     }
 
     // Video Transport Controls
@@ -839,6 +935,8 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         roiLastScanNs.clear()
         lastFeedFrameTsNs = 0L
         lastProcFrameTsNs = 0L
+        store.saveFeedSource(source)
+        store.saveSelectedVideoUri(videoUri?.toString())
         if (source == FeedSource.CAMERA) {
             videoJob?.cancel()
             videoJob = null
@@ -1901,15 +1999,15 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
 
         var savedImageUri: String? = null
         if (settings.saveSnapshots && annotated != null) {
-            savedImageUri = mediaCapture.saveSnapshotToGallery(
+            savedImageUri = mediaCapture.saveSnapshotToLocation(
                 annotated,
                 primary.category.label.lowercase(),
-                settings.jpegQuality
+                settings
             )?.toString()
         }
 
         if (allowVideoClip && settings.saveVideoClips) {
-            val started = mediaCapture.startOrExtendClipRecording(videoCaptureRef) { finalizedUri ->
+            val started = mediaCapture.startOrExtendClipRecording(videoCaptureRef, settings) { finalizedUri ->
                 _uiState.update { s ->
                     val updatedEvents = s.events.mapIndexed { idx, ev ->
                         if (idx == 0 && ev.videoUri == null) ev.copy(videoUri = finalizedUri) else ev
@@ -1924,6 +2022,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                 clipStopJob = viewModelScope.launch {
                     delay(settings.clipDurationSec * 1000L)
                     mediaCapture.stopClipRecording()
+        store.flushBlocking()
                 }
             }
         }
@@ -2001,6 +2100,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         clipStopJob?.cancel()
         telemetryJob?.cancel()
         mediaCapture.stopClipRecording()
+        store.flushBlocking()
         try { toneGenerator?.release() } catch (_: Throwable) {}
         tfliteExecutor.execute {
             detector.closeInterpreter()

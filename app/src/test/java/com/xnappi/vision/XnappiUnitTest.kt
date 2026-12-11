@@ -1,7 +1,11 @@
 package com.xnappi.vision
 
 import com.xnappi.vision.ml.ObjectDetectorEngine
+import com.xnappi.vision.model.AcceleratorMode
 import com.xnappi.vision.model.AutoCalibResult
+import com.xnappi.vision.model.BackendBenchmarkResult
+import com.xnappi.vision.model.PushSettings
+import com.xnappi.vision.model.SaveLocationMode
 import com.xnappi.vision.model.DetectionBox
 import com.xnappi.vision.model.RoiConfig
 import com.xnappi.vision.model.SensitivityProfile
@@ -163,5 +167,23 @@ class XnappiUnitTest {
         assertEquals(2, filtered.size)
         assertEquals(0.90f, filtered[0].confidence, 0.001f)
         assertEquals(TargetCategory.CAR, filtered[1].category)
+    }
+
+    @Test
+    fun saveLocationModesAndBenchmarkResultDefaultsAreValid() {
+        val settings = PushSettings()
+        assertEquals(SaveLocationMode.PUBLIC_GALLERY, settings.saveLocationMode)
+        assertEquals("", settings.customFolderUri)
+        assertEquals(4, SaveLocationMode.values().size)
+        val bench = BackendBenchmarkResult(
+            mode = AcceleratorMode.CPU,
+            avgMs = 28.4f,
+            maxFps = 35,
+            supported = true,
+            note = "4-thread XNNPACK INT8",
+            isSelected = true
+        )
+        assertTrue(bench.supported)
+        assertEquals(35, bench.maxFps)
     }
 }
