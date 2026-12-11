@@ -548,7 +548,7 @@ pub fn extract_argb_crop_to_rgb(
     }
 }
 
-fn pack_analysis_result(env: &mut JNIEnv, res: &MotionAnalysisResult) -> jni::errors::Result<JFloatArray> {
+fn pack_analysis_result<'local>(env: &mut JNIEnv<'local>, res: &MotionAnalysisResult) -> jni::errors::Result<JFloatArray<'local>> {
     let mut packed = Vec::with_capacity(8 + res.per_roi_energy.len());
     packed.push(if res.triggered { 1.0 } else { 0.0 });
     packed.push(res.max_motion_score);

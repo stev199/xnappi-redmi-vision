@@ -44,7 +44,7 @@ jobs:
 
       - name: Run Rust Unit Tests
         working-directory: rust-core
-        run: cargo test --release
+        run: cargo test
 
       - name: Compile Rust NDK Shared Libraries (arm64-v8a + x86_64)
         working-directory: rust-core
