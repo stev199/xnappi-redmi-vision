@@ -630,9 +630,8 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     min_area_pct: jfloat,
     stride_step: jint,
 ) -> JFloatArray<'local> {
-    let fallback = || env.new_float_array(8).expect("alloc float array");
     if handle == 0 {
-        return fallback();
+        return env.new_float_array(8).expect("alloc float array");
     }
     let engine = &mut *(handle as *mut MotionRoiEngine);
     let len = env.get_array_length(&roi_flat).unwrap_or(0) as usize;
@@ -643,7 +642,7 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     let rois = MotionRoiEngine::parse_rois(&roi_vec);
 
     let Some(y_slice) = direct_buffer_slice(&env, &y_buffer) else {
-        return fallback();
+        return env.new_float_array(8).expect("alloc float array");
     };
     let res = engine.analyze_luma_grid(
         y_slice,
@@ -655,7 +654,10 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
         min_area_pct,
         stride_step.max(1) as usize,
     );
-    pack_analysis_result(&mut env, &res).unwrap_or_else(|_| fallback())
+    match pack_analysis_result(&mut env, &res) {
+        Ok(arr) => arr,
+        Err(_) => env.new_float_array(8).expect("alloc float array"),
+    }
 }
 
 #[no_mangle]
@@ -671,9 +673,8 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     min_area_pct: jfloat,
     stride_step: jint,
 ) -> JFloatArray<'local> {
-    let fallback = || env.new_float_array(8).expect("alloc float array");
     if handle == 0 {
-        return fallback();
+        return env.new_float_array(8).expect("alloc float array");
     }
     let engine = &mut *(handle as *mut MotionRoiEngine);
     let px_len = env.get_array_length(&argb_array).unwrap_or(0) as usize;
@@ -702,7 +703,10 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
         min_area_pct,
         stride_step.max(1) as usize,
     );
-    pack_analysis_result(&mut env, &res).unwrap_or_else(|_| fallback())
+    match pack_analysis_result(&mut env, &res) {
+        Ok(arr) => arr,
+        Err(_) => env.new_float_array(8).expect("alloc float array"),
+    }
 }
 
 #[no_mangle]
