@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
-import kotlin.coroutines.isActive
+import kotlinx.coroutines.isActive
 import kotlin.math.sin
 
 sealed class VideoDecodedFrame {
