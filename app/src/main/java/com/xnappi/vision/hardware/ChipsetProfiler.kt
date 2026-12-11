@@ -20,6 +20,11 @@ class ChipsetProfiler(private val context: Context) {
 
     private var avgInferenceMs = 0f
     private var sampleCount = 0
+    private var benchmarkSummary = ""
+
+    fun updateBenchmarkSummary(summary: String) {
+        benchmarkSummary = summary
+    }
 
     fun detectChipset(activeDelegate: AcceleratorMode): ChipsetInfo {
         val model = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
@@ -57,13 +62,15 @@ class ChipsetProfiler(private val context: Context) {
             gpuSupported = gpuSupported,
             thermalStatusLabel = readThermalLabel(),
             activeDelegate = activeDelegate,
-            rustAbi = abiInfo
+            rustAbi = abiInfo,
+            benchmarkSummary = benchmarkSummary
         )
     }
 
     fun chooseOptimalAccelerator(
         requested: AcceleratorMode,
-        lastLatencyMs: Float
+        lastLatencyMs: Float,
+        fastestBenchmarked: AcceleratorMode
     ): AcceleratorMode {
         if (requested != AcceleratorMode.AUTO) {
             return requested
@@ -78,15 +85,11 @@ class ChipsetProfiler(private val context: Context) {
         if (thermalStatus >= 3) {
             return AcceleratorMode.CPU
         }
-        if (thermalStatus == 2) {
-            return AcceleratorMode.NNAPI
-        }
 
-        if (gpuSupported && (sampleCount < 4 || avgInferenceMs < 95f)) {
-            return AcceleratorMode.GPU
+        if (sampleCount >= 4 && avgInferenceMs > 120f && fastestBenchmarked != AcceleratorMode.CPU) {
+            return AcceleratorMode.CPU
         }
-
-        return if (avgInferenceMs in 1f..120f) AcceleratorMode.NNAPI else AcceleratorMode.CPU
+        return fastestBenchmarked
     }
 
     private fun readThermalCode(): Int {

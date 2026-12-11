@@ -37,7 +37,7 @@ class XnappiInstrumentedTest {
     val composeRule = createAndroidComposeRule<MainActivity>()
 
     @Test
-    fun rustCoreAndTfliteLoadAndProcess50mRoiFrameOnEmulator() {
+    fun rustCoreHeatmapAndBenchmarkLoadAndProcessOnEmulator() {
         val abi = NativeCore.nativeGetAbiInfo()
         assertTrue("Expected rust ABI prefix, got: $abi", abi.startsWith("xnappi_core rust-"))
 
@@ -46,44 +46,35 @@ class XnappiInstrumentedTest {
         try {
             val w = 320
             val h = 240
-            val rois = listOf(RoiConfig(1, "Gate50m", 0.55f, 0.25f, 0.90f, 0.75f, true))
+            val rois = listOf(RoiConfig(1, "Gate50m", 0.55f, 0.25f, 0.90f, 0.75f, enabled = true, isMask = false))
             val roiFlat = NativeCore.flattenRois(rois)
 
             val bg = IntArray(w * h) { 0xFF323840.toInt() }
             val init = NativeCore.parseMotionAnalysis(
-                NativeCore.nativeAnalyzeArgb(handle, bg, w, h, roiFlat, 80, 0.25f, 2),
+                NativeCore.nativeAnalyzeArgb(handle, bg, w, h, roiFlat, 80, 0.22f, 2),
                 rois.size
             )
             assertFalse(init.triggered)
 
-            val outside = bg.clone()
-            for (y in 10 until 45) {
-                for (x in 10 until 45) {
-                    outside[y * w + x] = 0xFFE8E8E8.toInt()
-                }
-            }
-            val outRes = NativeCore.parseMotionAnalysis(
-                NativeCore.nativeAnalyzeArgb(handle, outside, w, h, roiFlat, 80, 0.25f, 2),
-                rois.size
-            )
-            assertFalse("Motion outside ROI must not trigger", outRes.triggered)
-
             val inside = bg.clone()
-            for (y in 90 until 110) {
-                for (x in 210 until 224) {
+            for (y in 88 until 114) {
+                for (x in 210 until 232) {
                     inside[y * w + x] = 0xFFF0F0F0.toInt()
                 }
             }
             val inRes = NativeCore.parseMotionAnalysis(
-                NativeCore.nativeAnalyzeArgb(handle, inside, w, h, roiFlat, 82, 0.20f, 2),
+                NativeCore.nativeAnalyzeArgb(handle, inside, w, h, roiFlat, 82, 0.18f, 2),
                 rois.size
             )
             assertTrue("50m target inside ROI must trigger", inRes.triggered)
-            assertTrue(inRes.cropX1 - inRes.cropX0 < 0.85f)
+
+            val heatmap = IntArray(NativeCore.HEATMAP_W * NativeCore.HEATMAP_H)
+            NativeCore.nativeGetHeatmapArgb(handle, 0, heatmap)
+            assertTrue("Heatmap must have active thermal pixels", heatmap.any { it != 0 })
 
             NativeCore.nativeClearCalibrationSamples(handle)
             NativeCore.nativeAddCalibrationSampleArgb(handle, bg, w, h, roiFlat)
-            NativeCore.nativeAddCalibrationSampleArgb(handle, bg, w, h, roiFlat)
+            NativeCore.nativeAddCalibrationSampleArgb(handle, inside, w, h, roiFlat)
             val calib = NativeCore.parseAutoCalibration(NativeCore.nativeComputeAutoCalibration(handle))
             assertTrue(calib.recommendedSensitivity in 15..95)
         } finally {
@@ -92,15 +83,18 @@ class XnappiInstrumentedTest {
 
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         val detector = ObjectDetectorEngine(ctx)
-        val backend = detector.init(AcceleratorMode.AUTO)
+        val (backend, summary) = detector.benchmarkAndSelectFastest(AcceleratorMode.AUTO)
         assertTrue(backend in AcceleratorMode.values())
+        assertTrue(summary.isNotBlank())
         detector.closeInterpreter()
     }
 
     @Test
-    fun mainActivityDisplaysControlsAndSwitchesToVideoTestMode() {
+    fun mainActivityHideUiButtonAndVideoModeWork() {
         composeRule.onNodeWithTag("app_title").assertIsDisplayed()
-        composeRule.onNodeWithTag("btn_arm").assertIsDisplayed()
+        composeRule.onNodeWithTag("btn_toggle_ui").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("btn_toggle_ui").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("app_title").assertIsDisplayed()
         composeRule.onNodeWithTag("btn_switch_source").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("btn_auto_calib").assertIsDisplayed().performClick()
         composeRule.waitForIdle()

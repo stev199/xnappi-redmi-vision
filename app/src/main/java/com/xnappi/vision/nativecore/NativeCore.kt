@@ -6,6 +6,9 @@ import com.xnappi.vision.model.RoiConfig
 import java.nio.ByteBuffer
 
 object NativeCore {
+    const val HEATMAP_W = 48
+    const val HEATMAP_H = 32
+
     init {
         System.loadLibrary("xnappi_core")
     }
@@ -20,6 +23,7 @@ object NativeCore {
         width: Int,
         height: Int,
         rowStride: Int,
+        rotationDeg: Int,
         roiFlat: FloatArray,
         sensitivity: Int,
         minAreaPct: Float,
@@ -37,6 +41,12 @@ object NativeCore {
         strideStep: Int
     ): FloatArray
 
+    external fun nativeGetHeatmapArgb(
+        handle: Long,
+        palette: Int,
+        outArgb: IntArray
+    )
+
     external fun nativeExtractYuvCropToRgb(
         yBuffer: ByteBuffer,
         uBuffer: ByteBuffer,
@@ -46,12 +56,29 @@ object NativeCore {
         yStride: Int,
         uvStride: Int,
         uvPixelStride: Int,
+        rotationDeg: Int,
         cropX0: Float,
         cropY0: Float,
         cropX1: Float,
         cropY1: Float,
+        nightGain: Float,
         outRgbBuffer: ByteBuffer,
         targetSize: Int
+    )
+
+    external fun nativeYuvToArgbRotated(
+        yBuffer: ByteBuffer,
+        uBuffer: ByteBuffer,
+        vBuffer: ByteBuffer,
+        width: Int,
+        height: Int,
+        yStride: Int,
+        uvStride: Int,
+        uvPixelStride: Int,
+        rotationDeg: Int,
+        outW: Int,
+        outH: Int,
+        outArgb: IntArray
     )
 
     external fun nativeExtractArgbCropToRgb(
@@ -62,6 +89,7 @@ object NativeCore {
         cropY0: Float,
         cropX1: Float,
         cropY1: Float,
+        nightGain: Float,
         outRgbBuffer: ByteBuffer,
         targetSize: Int
     )
@@ -74,6 +102,7 @@ object NativeCore {
         width: Int,
         height: Int,
         rowStride: Int,
+        rotationDeg: Int,
         roiFlat: FloatArray
     ): Float
 
@@ -90,25 +119,26 @@ object NativeCore {
     external fun nativeGetAbiInfo(): String
 
     fun flattenRois(rois: List<RoiConfig>): FloatArray {
-        val flat = FloatArray(rois.size * 6)
+        val flat = FloatArray(rois.size * 7)
         rois.forEachIndexed { idx, roi ->
-            val base = idx * 6
+            val base = idx * 7
             flat[base] = roi.id.toFloat()
             flat[base + 1] = roi.x0
             flat[base + 2] = roi.y0
             flat[base + 3] = roi.x1
             flat[base + 4] = roi.y1
             flat[base + 5] = if (roi.enabled) 1f else 0f
+            flat[base + 6] = if (roi.isMask) 1f else 0f
         }
         return flat
     }
 
     fun parseMotionAnalysis(raw: FloatArray, roiCount: Int): MotionAnalysis {
-        if (raw.size < 8) {
-            return MotionAnalysis(false, 0f, -1, 0f, 0f, 1f, 1f, 0f, FloatArray(roiCount))
+        if (raw.size < 9) {
+            return MotionAnalysis(false, 0f, -1, 0f, 0f, 1f, 1f, 0f, 128f, FloatArray(roiCount))
         }
-        val energies = if (raw.size > 8) {
-            raw.copyOfRange(8, raw.size)
+        val energies = if (raw.size > 9) {
+            raw.copyOfRange(9, raw.size)
         } else {
             FloatArray(roiCount)
         }
@@ -121,13 +151,14 @@ object NativeCore {
             cropX1 = raw[5],
             cropY1 = raw[6],
             activePixelRatio = raw[7],
+            avgLuma = raw[8],
             perRoiEnergy = energies
         )
     }
 
     fun parseAutoCalibration(raw: FloatArray): AutoCalibResult {
         if (raw.size < 4) {
-            return AutoCalibResult(72, 0.30f, 2.5f, 8.0f)
+            return AutoCalibResult(74, 0.28f, 2.5f, 8.0f)
         }
         return AutoCalibResult(
             recommendedSensitivity = raw[0].toInt().coerceIn(15, 95),

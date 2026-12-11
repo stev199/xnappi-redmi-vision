@@ -1,6 +1,9 @@
 package com.xnappi.vision.ui
 
+import android.graphics.Bitmap
 import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -21,13 +24,17 @@ import androidx.compose.ui.input.pointer.pointerInput
 import com.xnappi.vision.model.DetectionBox
 import com.xnappi.vision.model.RoiConfig
 import com.xnappi.vision.model.TargetCategory
+import com.xnappi.vision.model.TrackTrail
+import com.xnappi.vision.model.TripwireLine
 import kotlin.math.hypot
 
 private enum class DragMode {
     NONE,
     DRAW_NEW,
     MOVE_ROI,
-    RESIZE_BR
+    RESIZE_BR,
+    TRIPWIRE_P0,
+    TRIPWIRE_P1
 }
 
 @Composable
@@ -35,11 +42,19 @@ fun RoiOverlayCanvas(
     rois: List<RoiConfig>,
     selectedRoiId: Int?,
     drawRoiMode: Boolean,
+    hideOverlays: Boolean,
+    heatmapBitmap: Bitmap?,
+    heatmapEnabled: Boolean,
+    heatmapAlpha: Float,
+    tripwire: TripwireLine,
+    showTrails: Boolean,
+    trackTrails: List<TrackTrail>,
     detections: List<DetectionBox>,
     activeCropRect: FloatArray?,
     onSelectRoi: (Int?) -> Unit,
     onAddRoi: (Float, Float, Float, Float) -> Unit,
     onUpdateRoi: (Int, Float, Float, Float, Float) -> Unit,
+    onUpdateTripwire: (Float, Float, Float, Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var draftStart by remember { mutableStateOf<Offset?>(null) }
@@ -50,7 +65,7 @@ fun RoiOverlayCanvas(
     val labelPaint = remember {
         Paint().apply {
             color = android.graphics.Color.WHITE
-            textSize = 32f
+            textSize = 30f
             isAntiAlias = true
             isFakeBoldText = true
         }
@@ -61,22 +76,32 @@ fun RoiOverlayCanvas(
             color = android.graphics.Color.argb(215, 10, 14, 20)
         }
     }
+    val heatmapPaint = remember {
+        Paint().apply {
+            isFilterBitmap = true
+            isAntiAlias = true
+        }
+    }
 
     Canvas(
         modifier = modifier
             .fillMaxSize()
-            .pointerInput(drawRoiMode, rois) {
+            .pointerInput(drawRoiMode, hideOverlays, rois) {
                 detectTapGestures { tap ->
-                    if (drawRoiMode) return@detectTapGestures
+                    if (drawRoiMode || hideOverlays) return@detectTapGestures
                     val nx = tap.x / size.width.coerceAtLeast(1)
                     val ny = tap.y / size.height.coerceAtLeast(1)
                     val hit = rois.lastOrNull { nx in it.x0..it.x1 && ny in it.y0..it.y1 }
                     onSelectRoi(hit?.id)
                 }
             }
-            .pointerInput(drawRoiMode, rois) {
+            .pointerInput(drawRoiMode, hideOverlays, rois, tripwire) {
                 detectDragGestures(
                     onDragStart = { start ->
+                        if (hideOverlays) {
+                            dragMode = DragMode.NONE
+                            return@detectDragGestures
+                        }
                         val w = size.width.coerceAtLeast(1).toFloat()
                         val h = size.height.coerceAtLeast(1).toFloat()
                         val nx = (start.x / w).coerceIn(0f, 1f)
@@ -86,8 +111,11 @@ fun RoiOverlayCanvas(
                             dragMode = DragMode.DRAW_NEW
                             draftStart = Offset(nx, ny)
                             draftEnd = Offset(nx, ny)
+                        } else if (tripwire.enabled && hypot((nx - tripwire.x0) * w, (ny - tripwire.y0) * h) < 60f) {
+                            dragMode = DragMode.TRIPWIRE_P0
+                        } else if (tripwire.enabled && hypot((nx - tripwire.x1) * w, (ny - tripwire.y1) * h) < 60f) {
+                            dragMode = DragMode.TRIPWIRE_P1
                         } else {
-                            // Check bottom-right resize handles first
                             val handleHit = rois.lastOrNull { r ->
                                 hypot((nx - r.x1) * w, (ny - r.y1) * h) < 58f
                             }
@@ -109,6 +137,7 @@ fun RoiOverlayCanvas(
                         }
                     },
                     onDrag = { change, dragAmount ->
+                        if (dragMode == DragMode.NONE) return@detectDragGestures
                         change.consume()
                         val w = size.width.coerceAtLeast(1).toFloat()
                         val h = size.height.coerceAtLeast(1).toFloat()
@@ -136,6 +165,22 @@ fun RoiOverlayCanvas(
                                 val nx1 = (target.x1 + dx).coerceIn(target.x0 + 0.06f, 0.99f)
                                 val ny1 = (target.y1 + dy).coerceIn(target.y0 + 0.06f, 0.99f)
                                 onUpdateRoi(target.id, target.x0, target.y0, nx1, ny1)
+                            }
+                            DragMode.TRIPWIRE_P0 -> {
+                                onUpdateTripwire(
+                                    tripwire.x0 + dx,
+                                    tripwire.y0 + dy,
+                                    tripwire.x1,
+                                    tripwire.y1
+                                )
+                            }
+                            DragMode.TRIPWIRE_P1 -> {
+                                onUpdateTripwire(
+                                    tripwire.x0,
+                                    tripwire.y0,
+                                    tripwire.x1 + dx,
+                                    tripwire.y1 + dy
+                                )
                             }
                             DragMode.NONE -> Unit
                         }
@@ -165,59 +210,101 @@ fun RoiOverlayCanvas(
         val w = size.width
         val h = size.height
 
-        // Draw ROIs
-        rois.forEach { roi ->
-            val baseColor = Color(roi.colorHex)
-            val isSelected = roi.id == selectedRoiId
-            val strokeColor = if (roi.enabled) baseColor else baseColor.copy(alpha = 0.35f)
-            val fillAlpha = if (roi.enabled) (0.06f + roi.motionEnergy * 0.22f) else 0.02f
-
-            val left = roi.x0 * w
-            val top = roi.y0 * h
-            val rw = (roi.x1 - roi.x0) * w
-            val rh = (roi.y1 - roi.y0) * h
-
-            drawRect(
-                color = baseColor.copy(alpha = fillAlpha),
-                topLeft = Offset(left, top),
-                size = Size(rw, rh)
+        // 1. Live Motion Heatmap (smoothed bilinear overlay where movement occurs!)
+        if (heatmapEnabled && heatmapBitmap != null && !heatmapBitmap.isRecycled) {
+            heatmapPaint.alpha = (heatmapAlpha * 255).toInt().coerceIn(20, 255)
+            drawContext.canvas.nativeCanvas.drawBitmap(
+                heatmapBitmap,
+                Rect(0, 0, heatmapBitmap.width, heatmapBitmap.height),
+                RectF(0f, 0f, w, h),
+                heatmapPaint
             )
-            drawRect(
-                color = strokeColor,
-                topLeft = Offset(left, top),
-                size = Size(rw, rh),
-                style = Stroke(
-                    width = if (isSelected) 5f else 3f,
-                    pathEffect = if (roi.enabled) null else PathEffect.dashPathEffect(floatArrayOf(12f, 10f))
+        }
+
+        // 2. ROIs (always visible in normal mode; subtle when hidden unless user disabled)
+        if (!hideOverlays) {
+            rois.forEach { roi ->
+                val baseColor = if (roi.isMask) Color(0xFFEF4444) else Color(roi.colorHex)
+                val isSelected = roi.id == selectedRoiId
+                val strokeColor = if (roi.enabled) baseColor else baseColor.copy(alpha = 0.35f)
+                val fillAlpha = when {
+                    !roi.enabled -> 0.02f
+                    roi.isMask -> 0.14f
+                    else -> 0.05f + roi.motionEnergy * 0.18f
+                }
+
+                val left = roi.x0 * w
+                val top = roi.y0 * h
+                val rw = (roi.x1 - roi.x0) * w
+                val rh = (roi.y1 - roi.y0) * h
+
+                drawRect(
+                    color = baseColor.copy(alpha = fillAlpha),
+                    topLeft = Offset(left, top),
+                    size = Size(rw, rh)
                 )
-            )
-
-            // Bottom-right drag resize handle
-            if (roi.enabled) {
-                drawCircle(
+                drawRect(
                     color = strokeColor,
-                    radius = if (isSelected) 14f else 10f,
-                    center = Offset(roi.x1 * w, roi.y1 * h)
+                    topLeft = Offset(left, top),
+                    size = Size(rw, rh),
+                    style = Stroke(
+                        width = if (isSelected) 4.5f else 2.5f,
+                        pathEffect = if (!roi.enabled || roi.isMask) PathEffect.dashPathEffect(floatArrayOf(12f, 10f)) else null
+                    )
                 )
+
+                if (roi.enabled) {
+                    drawCircle(
+                        color = strokeColor,
+                        radius = if (isSelected) 13f else 9f,
+                        center = Offset(roi.x1 * w, roi.y1 * h)
+                    )
+                }
+
+                val tag = if (roi.isMask) {
+                    "${roi.name} (Mask)"
+                } else {
+                    "${roi.name} ${(roi.motionEnergy * 100).toInt()}%"
+                }
+                val tw = labelPaint.measureText(tag)
+                drawContext.canvas.nativeCanvas.apply {
+                    drawRect(left, (top - 34f).coerceAtLeast(0f), left + tw + 14f, top, boxBgPaint)
+                    drawText(tag, left + 7f, (top - 8f).coerceAtLeast(24f), labelPaint)
+                }
             }
 
-            // ROI Label
-            val tag = "${roi.name} ${(roi.motionEnergy * 100).toInt()}%"
-            val tw = labelPaint.measureText(tag)
-            drawContext.canvas.nativeCanvas.apply {
-                drawRect(left, (top - 36f).coerceAtLeast(0f), left + tw + 16f, top, boxBgPaint)
-                drawText(tag, left + 8f, (top - 9f).coerceAtLeast(26f), labelPaint)
+            // Virtual Tripwire Line
+            if (tripwire.enabled) {
+                val p0 = Offset(tripwire.x0 * w, tripwire.y0 * h)
+                val p1 = Offset(tripwire.x1 * w, tripwire.y1 * h)
+                drawLine(
+                    color = Color(0xFFF43F5E),
+                    start = p0,
+                    end = p1,
+                    strokeWidth = 5f,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(16f, 10f))
+                )
+                drawCircle(color = Color(0xFFF43F5E), radius = 14f, center = p0)
+                drawCircle(color = Color(0xFFF43F5E), radius = 14f, center = p1)
+                val midX = (p0.x + p1.x) * 0.5f
+                val midY = (p0.y + p1.y) * 0.5f
+                val twLabel = "Tripwire · ${tripwire.crossingCount}"
+                val twWidth = labelPaint.measureText(twLabel)
+                drawContext.canvas.nativeCanvas.apply {
+                    drawRect(midX - twWidth * 0.5f - 8f, midY - 38f, midX + twWidth * 0.5f + 8f, midY - 6f, boxBgPaint)
+                    drawText(twLabel, midX - twWidth * 0.5f, midY - 14f, labelPaint)
+                }
             }
         }
 
-        // Draw active 50m telephoto crop indicator
-        if (activeCropRect != null && activeCropRect.size >= 4) {
+        // 3. Active 50m zoom crop bracket
+        if (!hideOverlays && activeCropRect != null && activeCropRect.size >= 4) {
             val cl = activeCropRect[0] * w
             val ct = activeCropRect[1] * h
             val cw = (activeCropRect[2] - activeCropRect[0]) * w
             val ch = (activeCropRect[3] - activeCropRect[1]) * h
             drawRect(
-                color = Color(0xFF22D3EE).copy(alpha = 0.75f),
+                color = Color(0xFF22D3EE).copy(alpha = 0.7f),
                 topLeft = Offset(cl, ct),
                 size = Size(cw, ch),
                 style = Stroke(
@@ -227,7 +314,7 @@ fun RoiOverlayCanvas(
             )
         }
 
-        // Draft ROI while dragging
+        // 4. Draft ROI
         val ds = draftStart
         val de = draftEnd
         if (ds != null && de != null) {
@@ -248,7 +335,29 @@ fun RoiOverlayCanvas(
             )
         }
 
-        // Confirmed Person / Car / Animal bounding boxes
+        // 5. Target Motion Trails
+        if (showTrails) {
+            trackTrails.forEach { trail ->
+                val trailColor = when (trail.category) {
+                    TargetCategory.PERSON -> Color(0xFF22C55E)
+                    TargetCategory.CAR -> Color(0xFF38BDF8)
+                    TargetCategory.ANIMAL -> Color(0xFFF59E0B)
+                }
+                for (i in 1 until trail.points.size) {
+                    val prev = trail.points[i - 1]
+                    val cur = trail.points[i]
+                    val alpha = i.toFloat() / trail.points.size.toFloat()
+                    drawLine(
+                        color = trailColor.copy(alpha = alpha * 0.85f),
+                        start = Offset(prev.first * w, prev.second * h),
+                        end = Offset(cur.first * w, cur.second * h),
+                        strokeWidth = 4f
+                    )
+                }
+            }
+        }
+
+        // 6. Confirmed Detections (shown even in Zen mode so user sees threats!)
         detections.forEach { box ->
             val boxColor = when (box.category) {
                 TargetCategory.PERSON -> Color(0xFF22C55E)
@@ -266,11 +375,12 @@ fun RoiOverlayCanvas(
                 size = Size(bw, bh),
                 style = Stroke(width = 5f)
             )
-            val txt = "${box.category.label} ${(box.confidence * 100).toInt()}% · ~${box.estimatedMeters}m"
+            val idStr = if (box.trackId > 0) "#${box.trackId} " else ""
+            val txt = "$idStr${box.category.label} ${(box.confidence * 100).toInt()}% · ~${box.estimatedMeters}m"
             val tw = labelPaint.measureText(txt)
             drawContext.canvas.nativeCanvas.apply {
-                drawRect(bl, (bt - 38f).coerceAtLeast(0f), bl + tw + 18f, bt, boxBgPaint)
-                drawText(txt, bl + 9f, (bt - 10f).coerceAtLeast(26f), labelPaint)
+                drawRect(bl, (bt - 36f).coerceAtLeast(0f), bl + tw + 18f, bt, boxBgPaint)
+                drawText(txt, bl + 9f, (bt - 9f).coerceAtLeast(25f), labelPaint)
             }
         }
     }

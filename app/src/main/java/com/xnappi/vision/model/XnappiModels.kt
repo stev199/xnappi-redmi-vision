@@ -8,14 +8,20 @@ enum class TargetCategory(val label: String) {
 
 enum class AcceleratorMode(val label: String) {
     AUTO("Auto"),
+    CPU("CPU XNNPACK"),
     GPU("GPU (Adreno)"),
-    NNAPI("DSP / NNAPI"),
-    CPU("CPU XNNPACK")
+    NNAPI("DSP / NNAPI")
 }
 
 enum class FeedSource(val label: String) {
     CAMERA("Live Camera"),
     VIDEO_TEST("Video Test")
+}
+
+enum class HeatmapPalette(val code: Int, val label: String) {
+    THERMAL(0, "Thermal"),
+    CYAN(1, "Radar"),
+    CRIMSON(2, "Crimson")
 }
 
 data class RoiConfig(
@@ -26,6 +32,7 @@ data class RoiConfig(
     val x1: Float,
     val y1: Float,
     val enabled: Boolean = true,
+    val isMask: Boolean = false,
     val colorHex: Long = 0xFF38BDF8,
     val motionEnergy: Float = 0f
 ) {
@@ -38,6 +45,15 @@ data class RoiConfig(
     }
 }
 
+data class TripwireLine(
+    val enabled: Boolean = false,
+    val x0: Float = 0.18f,
+    val y0: Float = 0.62f,
+    val x1: Float = 0.82f,
+    val y1: Float = 0.62f,
+    val crossingCount: Int = 0
+)
+
 data class DetectionBox(
     val category: TargetCategory,
     val rawLabel: String,
@@ -47,17 +63,27 @@ data class DetectionBox(
     val x1: Float,
     val y1: Float,
     val estimatedMeters: Int,
-    val roiId: Int
+    val roiId: Int,
+    val trackId: Int = 0
+)
+
+data class TrackTrail(
+    val trackId: Int,
+    val category: TargetCategory,
+    val points: List<Pair<Float, Float>>
 )
 
 data class SensitivityProfile(
-    val sensitivity: Int = 74,
-    val minAreaPct: Float = 0.28f,
-    val confidenceThreshold: Float = 0.44f,
+    val sensitivity: Int = 76,
+    val minAreaPct: Float = 0.22f,
+    val confidenceThreshold: Float = 0.32f,
     val strideStep: Int = 2,
     val detectPerson: Boolean = true,
     val detectCar: Boolean = true,
     val detectAnimal: Boolean = true,
+    val nightBoostGain: Float = 1.0f,
+    val autoNightBoost: Boolean = true,
+    val dwellSeconds: Int = 0,
     val calibratedFrom: String = "Default"
 )
 
@@ -77,6 +103,7 @@ data class MotionAnalysis(
     val cropX1: Float,
     val cropY1: Float,
     val activePixelRatio: Float,
+    val avgLuma: Float,
     val perRoiEnergy: FloatArray
 )
 
@@ -101,7 +128,8 @@ data class ChipsetInfo(
     val gpuSupported: Boolean,
     val thermalStatusLabel: String,
     val activeDelegate: AcceleratorMode,
-    val rustAbi: String
+    val rustAbi: String,
+    val benchmarkSummary: String = ""
 )
 
 data class PushSettings(
@@ -111,5 +139,6 @@ data class PushSettings(
     val saveSnapshots: Boolean = true,
     val saveVideoClips: Boolean = true,
     val clipDurationSec: Int = 10,
-    val cooldownSec: Int = 6
+    val cooldownSec: Int = 6,
+    val playSirenOnDetect: Boolean = false
 )

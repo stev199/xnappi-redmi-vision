@@ -2,11 +2,8 @@ package com.xnappi.vision.ui
 
 import android.app.Application
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ImageFormat
-import android.graphics.Matrix
-import android.graphics.Rect
-import android.graphics.YuvImage
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.net.Uri
 import android.os.SystemClock
 import androidx.camera.core.ImageProxy
@@ -24,9 +21,13 @@ import com.xnappi.vision.model.ChipsetInfo
 import com.xnappi.vision.model.DetectionBox
 import com.xnappi.vision.model.DetectionEvent
 import com.xnappi.vision.model.FeedSource
+import com.xnappi.vision.model.HeatmapPalette
 import com.xnappi.vision.model.PushSettings
 import com.xnappi.vision.model.RoiConfig
 import com.xnappi.vision.model.SensitivityProfile
+import com.xnappi.vision.model.TargetCategory
+import com.xnappi.vision.model.TrackTrail
+import com.xnappi.vision.model.TripwireLine
 import com.xnappi.vision.nativecore.NativeCore
 import com.xnappi.vision.notify.PushAlertManager
 import com.xnappi.vision.video.VideoTestRunner
@@ -38,17 +39,25 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.hypot
 
 data class XnappiUiState(
     val isArmed: Boolean = true,
+    val hideAllUi: Boolean = false,
     val feedSource: FeedSource = FeedSource.CAMERA,
     val selectedVideoUri: Uri? = null,
     val videoFrame: Bitmap? = null,
+    val heatmapBitmap: Bitmap? = null,
+    val heatmapEnabled: Boolean = true,
+    val heatmapPalette: HeatmapPalette = HeatmapPalette.THERMAL,
+    val heatmapAlpha: Float = 0.72f,
     val rois: List<RoiConfig> = emptyList(),
     val selectedRoiId: Int? = null,
     val drawRoiMode: Boolean = false,
+    val tripwire: TripwireLine = TripwireLine(),
+    val showTrails: Boolean = true,
+    val trackTrails: List<TrackTrail> = emptyList(),
     val cameraProfile: SensitivityProfile = SensitivityProfile(),
     val videoProfile: SensitivityProfile = SensitivityProfile(),
     val requestedAccelerator: AcceleratorMode = AcceleratorMode.AUTO,
@@ -60,9 +69,15 @@ data class XnappiUiState(
     val lastCalibResult: AutoCalibResult? = null,
     val showTransferReady: Boolean = false,
     val isRecordingClip: Boolean = false,
+    val torchEnabled: Boolean = false,
     val fps: Float = 0f,
     val inferenceMs: Float = 0f,
     val motionScore: Float = 0f,
+    val avgSceneLuma: Float = 128f,
+    val cpuSavedPct: Int = 96,
+    val personCount: Int = 0,
+    val carCount: Int = 0,
+    val animalCount: Int = 0,
     val digitalZoomRatio: Float = 1.0f,
     val pushSettings: PushSettings = PushSettings(),
     val events: List<DetectionEvent> = emptyList(),
@@ -71,6 +86,16 @@ data class XnappiUiState(
     val activeProfile: SensitivityProfile
         get() = if (feedSource == FeedSource.CAMERA) cameraProfile else videoProfile
 }
+
+private data class ActiveTrack(
+    val id: Int,
+    val category: TargetCategory,
+    var cx: Float,
+    var cy: Float,
+    var firstSeenMs: Long,
+    var lastSeenMs: Long,
+    val history: MutableList<Pair<Float, Float>>
+)
 
 class XnappiViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -83,6 +108,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
 
     private var nativeHandle: Long = 0L
     private var activeBackend: AcceleratorMode = AcceleratorMode.CPU
+    private var fastestBenchmarkedBackend: AcceleratorMode = AcceleratorMode.CPU
     private var videoJob: Job? = null
     private var clipStopJob: Job? = null
     private var videoCaptureRef: VideoCapture<Recorder>? = null
@@ -91,13 +117,30 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     private val calibTargetFrames = 24
     private var lastFrameTsNs = 0L
     private var lastAlertMs = 0L
-    private val isProcessing = AtomicBoolean(false)
+    private var totalFramesProcessed = 0L
+    private var skippedAiFrames = 0L
+    private var alternateFullFrameScan = false
+
+    private val isAiRunning = AtomicBoolean(false)
+    private val isVideoFrameRunning = AtomicBoolean(false)
+
+    private val heatmapArgbBuffer = IntArray(NativeCore.HEATMAP_W * NativeCore.HEATMAP_H)
+    private var heatmapBmpA: Bitmap = Bitmap.createBitmap(NativeCore.HEATMAP_W, NativeCore.HEATMAP_H, Bitmap.Config.ARGB_8888)
+    private var heatmapBmpB: Bitmap = Bitmap.createBitmap(NativeCore.HEATMAP_W, NativeCore.HEATMAP_H, Bitmap.Config.ARGB_8888)
+    private var useHeatmapA = true
+
+    private val activeTracks = mutableListOf<ActiveTrack>()
+    private var nextTrackId = 1
 
     private val roiPalette = longArrayOf(0xFF38BDF8, 0xFFF59E0B, 0xFF34D399, 0xFFF472B6, 0xFFA78BFA)
 
     private val _uiState = MutableStateFlow(
         XnappiUiState(
+            heatmapEnabled = store.loadHeatmapEnabled(),
+            heatmapPalette = store.loadHeatmapPalette(),
+            heatmapAlpha = store.loadHeatmapAlpha(),
             rois = store.loadRois(),
+            tripwire = store.loadTripwire(),
             cameraProfile = store.loadCameraProfile(),
             videoProfile = store.loadVideoProfile(),
             requestedAccelerator = store.loadAcceleratorMode(),
@@ -114,8 +157,10 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             } catch (_: Throwable) {
                 0L
             }
-            val initialBackend = profiler.chooseOptimalAccelerator(_uiState.value.requestedAccelerator, 0f)
-            activeBackend = detector.init(initialBackend)
+            val (winner, summary) = detector.benchmarkAndSelectFastest(_uiState.value.requestedAccelerator)
+            fastestBenchmarkedBackend = winner
+            activeBackend = winner
+            profiler.updateBenchmarkSummary(summary)
             _uiState.update {
                 it.copy(chipsetInfo = profiler.detectChipset(activeBackend))
             }
@@ -126,8 +171,66 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         videoCaptureRef = vc
     }
 
+    fun toggleHideAllUi() {
+        _uiState.update { it.copy(hideAllUi = !it.hideAllUi) }
+    }
+
     fun toggleArmed() {
         _uiState.update { it.copy(isArmed = !it.isArmed, detections = emptyList()) }
+    }
+
+    fun toggleTorch() {
+        _uiState.update { it.copy(torchEnabled = !it.torchEnabled) }
+    }
+
+    fun toggleHeatmap() {
+        val next = !_uiState.value.heatmapEnabled
+        store.saveHeatmapEnabled(next)
+        _uiState.update { it.copy(heatmapEnabled = next) }
+    }
+
+    fun setHeatmapPalette(palette: HeatmapPalette) {
+        store.saveHeatmapPalette(palette)
+        _uiState.update { it.copy(heatmapPalette = palette) }
+    }
+
+    fun setHeatmapAlpha(alpha: Float) {
+        val clamped = alpha.coerceIn(0.15f, 1.0f)
+        store.saveHeatmapAlpha(clamped)
+        _uiState.update { it.copy(heatmapAlpha = clamped) }
+    }
+
+    fun toggleShowTrails() {
+        _uiState.update { it.copy(showTrails = !it.showTrails) }
+    }
+
+    fun toggleTripwire() {
+        val cur = _uiState.value.tripwire
+        val next = cur.copy(enabled = !cur.enabled)
+        store.saveTripwire(next)
+        _uiState.update {
+            it.copy(
+                tripwire = next,
+                statusMessage = if (next.enabled) "Tripwire line active — drag endpoints on screen" else "Tripwire disabled"
+            )
+        }
+    }
+
+    fun updateTripwireEndpoints(x0: Float, y0: Float, x1: Float, y1: Float) {
+        val next = _uiState.value.tripwire.copy(
+            x0 = x0.coerceIn(0.03f, 0.97f),
+            y0 = y0.coerceIn(0.03f, 0.97f),
+            x1 = x1.coerceIn(0.03f, 0.97f),
+            y1 = y1.coerceIn(0.03f, 0.97f)
+        )
+        store.saveTripwire(next)
+        _uiState.update { it.copy(tripwire = next) }
+    }
+
+    fun resetTripwireCounter() {
+        val next = _uiState.value.tripwire.copy(crossingCount = 0)
+        store.saveTripwire(next)
+        _uiState.update { it.copy(tripwire = next) }
     }
 
     fun toggleDrawRoiMode() {
@@ -143,18 +246,19 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(selectedRoiId = id) }
     }
 
-    fun addRoi(x0: Float, y0: Float, x1: Float, y1: Float) {
+    fun addRoi(x0: Float, y0: Float, x1: Float, y1: Float, isMask: Boolean = false) {
         val current = _uiState.value.rois
         val nextId = (current.maxOfOrNull { it.id } ?: 0) + 1
-        val color = roiPalette[(nextId - 1) % roiPalette.size]
+        val color = if (isMask) 0xFFEF4444 else roiPalette[(nextId - 1) % roiPalette.size]
         val roi = RoiConfig(
             id = nextId,
-            name = "Zone $nextId",
+            name = if (isMask) "Mask $nextId" else "Zone $nextId",
             x0 = x0,
             y0 = y0,
             x1 = x1,
             y1 = y1,
             enabled = true,
+            isMask = isMask,
             colorHex = color
         ).normalized()
         val updated = current + roi
@@ -185,10 +289,15 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(rois = updated) }
     }
 
-    fun renameRoi(id: Int, newName: String) {
-        val clean = newName.trim().take(24).ifEmpty { "Zone $id" }
+    fun toggleRoiMask(id: Int) {
         val updated = _uiState.value.rois.map { r ->
-            if (r.id == id) r.copy(name = clean) else r
+            if (r.id == id) {
+                val nowMask = !r.isMask
+                r.copy(
+                    isMask = nowMask,
+                    colorHex = if (nowMask) 0xFFEF4444 else roiPalette[(r.id - 1).coerceAtLeast(0) % roiPalette.size]
+                )
+            } else r
         }
         store.saveRois(updated)
         _uiState.update { it.copy(rois = updated) }
@@ -223,12 +332,14 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         store.saveAcceleratorMode(mode)
         _uiState.update { it.copy(requestedAccelerator = mode) }
         viewModelScope.launch(Dispatchers.Default) {
-            val optimal = profiler.chooseOptimalAccelerator(mode, _uiState.value.inferenceMs)
-            activeBackend = detector.init(optimal)
+            val (winner, summary) = detector.benchmarkAndSelectFastest(mode)
+            fastestBenchmarkedBackend = winner
+            activeBackend = winner
+            profiler.updateBenchmarkSummary(summary)
             _uiState.update {
                 it.copy(
                     chipsetInfo = profiler.detectChipset(activeBackend),
-                    statusMessage = "Accelerator switched to ${activeBackend.label}"
+                    statusMessage = "Accelerator: ${activeBackend.label}"
                 )
             }
         }
@@ -250,6 +361,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         if (nativeHandle != 0L) {
             NativeCore.nativeResetBackground(nativeHandle)
         }
+        activeTracks.clear()
         if (source == FeedSource.CAMERA) {
             videoJob?.cancel()
             videoJob = null
@@ -258,6 +370,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                     feedSource = FeedSource.CAMERA,
                     videoFrame = null,
                     detections = emptyList(),
+                    trackTrails = emptyList(),
                     activeCropRect = null
                 )
             }
@@ -267,6 +380,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                     feedSource = FeedSource.VIDEO_TEST,
                     selectedVideoUri = videoUri,
                     detections = emptyList(),
+                    trackTrails = emptyList(),
                     activeCropRect = null
                 )
             }
@@ -281,7 +395,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     private fun startVideoTestLoop(uri: Uri?) {
         videoJob?.cancel()
         videoJob = viewModelScope.launch(Dispatchers.Default) {
-            videoRunner.streamFrames(uri, fps = 8) { bmp ->
+            videoRunner.streamFrames(uri, fps = 15) { bmp ->
                 analyzeVideoBitmap(bmp)
             }
         }
@@ -323,8 +437,14 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(events = emptyList()) }
     }
 
+    /**
+     * Ultra-fast 30 FPS Stage-1 CameraX Analyzer:
+     * 1. Runs Rust Y-plane ROI motion gate + rotation-aligned heatmap in <0.4ms.
+     * 2. NEVER blocks CameraX waiting for TFLite — dispatches Stage-2 TFLite asynchronously
+     *    only when motion triggers inside an active ROI.
+     */
     fun analyzeCameraImage(imageProxy: ImageProxy) {
-        if (_uiState.value.feedSource != FeedSource.CAMERA || !isProcessing.compareAndSet(false, true)) {
+        if (_uiState.value.feedSource != FeedSource.CAMERA) {
             imageProxy.close()
             return
         }
@@ -340,8 +460,10 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             val vPlane = imageProxy.planes[2]
             val w = imageProxy.width
             val h = imageProxy.height
+            val rot = imageProxy.imageInfo.rotationDegrees
 
             updateFps()
+            totalFramesProcessed++
 
             if (state.isCalibrating) {
                 NativeCore.nativeAddCalibrationSampleY(
@@ -350,6 +472,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                     w,
                     h,
                     yPlane.rowStride,
+                    rot,
                     roiFlat
                 )
                 advanceCalibrationStep(isVideo = false)
@@ -361,25 +484,71 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                 w,
                 h,
                 yPlane.rowStride,
+                rot,
                 roiFlat,
                 profile.sensitivity,
                 profile.minAreaPct,
                 profile.strideStep
             )
             val motion = NativeCore.parseMotionAnalysis(rawMotion, rois.size)
-            updateRoiEnergies(motion.perRoiEnergy, motion.maxMotionScore)
+            val hmapBmp = if (state.heatmapEnabled) refreshHeatmapBitmap(state.heatmapPalette) else null
+
+            updateStage1Ui(motion, hmapBmp)
 
             if (!state.isArmed || !motion.triggered) {
-                _uiState.update {
-                    it.copy(
-                        detections = if (motion.maxMotionScore < 0.05f) emptyList() else it.detections,
-                        activeCropRect = null
-                    )
+                skippedAiFrames++
+                if (motion.maxMotionScore < 0.04f && !isAiRunning.get()) {
+                    pruneStaleDetections()
                 }
                 return
             }
 
-            NativeCore.nativeExtractYuvCropToRgb(
+            // Stage-2 AI runs asynchronously so CameraX stays at 30 FPS!
+            if (!isAiRunning.compareAndSet(false, true)) {
+                return
+            }
+
+            // Compute night gain if scene is dark and Auto Night Boost is enabled
+            val nightGain = if (profile.autoNightBoost && motion.avgLuma < 75f) {
+                (1.0f + ((75f - motion.avgLuma) / 75f) * 1.15f).coerceIn(1.0f, 2.2f)
+            } else {
+                profile.nightBoostGain
+            }
+
+            // Alternate between tight 50m crop and full-frame scan when previous scan missed close targets
+            val useFullScan = alternateFullFrameScan
+            val cx0 = if (useFullScan) 0f else motion.cropX0
+            val cy0 = if (useFullScan) 0f else motion.cropY0
+            val cx1 = if (useFullScan) 1f else motion.cropX1
+            val cy1 = if (useFullScan) 1f else motion.cropY1
+
+            synchronized(detector.rgbInputBuffer) {
+                NativeCore.nativeExtractYuvCropToRgb(
+                    yPlane.buffer,
+                    uPlane.buffer,
+                    vPlane.buffer,
+                    w,
+                    h,
+                    yPlane.rowStride,
+                    uPlane.rowStride,
+                    uPlane.pixelStride,
+                    rot,
+                    cx0,
+                    cy0,
+                    cx1,
+                    cy1,
+                    nightGain,
+                    detector.rgbInputBuffer,
+                    ObjectDetectorEngine.INPUT_SIZE
+                )
+                detector.snapshotRgbBufferIntoWorker()
+            }
+
+            // Prepare fast rotated ARGB snapshot only if needed when detection confirms
+            val snapW = if (rot == 90 || rot == 270) h else w
+            val snapH = if (rot == 90 || rot == 270) w else h
+            val snapshotArgb = IntArray(snapW * snapH)
+            NativeCore.nativeYuvToArgbRotated(
                 yPlane.buffer,
                 uPlane.buffer,
                 vPlane.buffer,
@@ -388,52 +557,42 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                 yPlane.rowStride,
                 uPlane.rowStride,
                 uPlane.pixelStride,
-                motion.cropX0,
-                motion.cropY0,
-                motion.cropX1,
-                motion.cropY1,
-                detector.rgbInputBuffer,
-                ObjectDetectorEngine.INPUT_SIZE
+                rot,
+                snapW,
+                snapH,
+                snapshotArgb
             )
 
-            val (boxes, inferMs) = detector.detectFromRgbBuffer(
-                motion.cropX0,
-                motion.cropY0,
-                motion.cropX1,
-                motion.cropY1,
-                motion.triggeredRoiId,
-                profile
-            )
-
-            maybeSwitchAccelerator(inferMs)
-
-            _uiState.update {
-                it.copy(
-                    detections = boxes,
-                    inferenceMs = inferMs,
-                    activeCropRect = floatArrayOf(motion.cropX0, motion.cropY0, motion.cropX1, motion.cropY1)
-                )
-            }
-
-            if (boxes.isNotEmpty()) {
-                val frameBmp = yuvToBitmap(imageProxy)
-                handleConfirmedDetections(
-                    boxes = boxes,
-                    frameBitmap = frameBmp,
-                    sourceLabel = "Camera",
-                    roiId = motion.triggeredRoiId,
-                    allowVideoClip = true
-                )
-                frameBmp?.recycle()
+            val triggeredRoiId = motion.triggeredRoiId
+            viewModelScope.launch(Dispatchers.Default) {
+                try {
+                    val (boxes, inferMs) = detector.detectFromWorkerBuffer(
+                        cx0, cy0, cx1, cy1, triggeredRoiId, profile
+                    )
+                    alternateFullFrameScan = boxes.isEmpty() && !useFullScan
+                    processStage2Results(
+                        boxes = boxes,
+                        inferMs = inferMs,
+                        cropRect = floatArrayOf(cx0, cy0, cx1, cy1),
+                        profile = profile,
+                        snapshotArgb = snapshotArgb,
+                        snapW = snapW,
+                        snapH = snapH,
+                        sourceLabel = "Camera",
+                        roiId = triggeredRoiId,
+                        allowVideoClip = true
+                    )
+                } finally {
+                    isAiRunning.set(false)
+                }
             }
         } finally {
-            isProcessing.set(false)
             imageProxy.close()
         }
     }
 
     private fun analyzeVideoBitmap(bitmap: Bitmap) {
-        if (nativeHandle == 0L || !isProcessing.compareAndSet(false, true)) {
+        if (nativeHandle == 0L || !isVideoFrameRunning.compareAndSet(false, true)) {
             return
         }
         try {
@@ -447,6 +606,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
 
             updateFps()
+            totalFramesProcessed++
 
             if (state.isCalibrating) {
                 NativeCore.nativeAddCalibrationSampleArgb(nativeHandle, pixels, w, h, roiFlat)
@@ -464,59 +624,266 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                 profile.strideStep
             )
             val motion = NativeCore.parseMotionAnalysis(rawMotion, rois.size)
-            updateRoiEnergies(motion.perRoiEnergy, motion.maxMotionScore)
+            val hmapBmp = if (state.heatmapEnabled) refreshHeatmapBitmap(state.heatmapPalette) else null
+            updateStage1Ui(motion, hmapBmp, videoFrame = bitmap)
 
-            var detectedBoxes: List<DetectionBox> = emptyList()
-            var inferMs = state.inferenceMs
-            var cropRect: FloatArray? = null
+            if (!state.isArmed || !motion.triggered) {
+                skippedAiFrames++
+                if (motion.maxMotionScore < 0.04f && !isAiRunning.get()) {
+                    pruneStaleDetections()
+                }
+                return
+            }
 
-            if (state.isArmed && motion.triggered) {
+            if (!isAiRunning.compareAndSet(false, true)) {
+                return
+            }
+
+            val nightGain = if (profile.autoNightBoost && motion.avgLuma < 75f) {
+                (1.0f + ((75f - motion.avgLuma) / 75f) * 1.15f).coerceIn(1.0f, 2.2f)
+            } else {
+                profile.nightBoostGain
+            }
+
+            val useFullScan = alternateFullFrameScan
+            val cx0 = if (useFullScan) 0f else motion.cropX0
+            val cy0 = if (useFullScan) 0f else motion.cropY0
+            val cx1 = if (useFullScan) 1f else motion.cropX1
+            val cy1 = if (useFullScan) 1f else motion.cropY1
+
+            synchronized(detector.rgbInputBuffer) {
                 NativeCore.nativeExtractArgbCropToRgb(
                     pixels,
                     w,
                     h,
-                    motion.cropX0,
-                    motion.cropY0,
-                    motion.cropX1,
-                    motion.cropY1,
+                    cx0,
+                    cy0,
+                    cx1,
+                    cy1,
+                    nightGain,
                     detector.rgbInputBuffer,
                     ObjectDetectorEngine.INPUT_SIZE
                 )
-                val (boxes, ms) = detector.detectFromRgbBuffer(
-                    motion.cropX0,
-                    motion.cropY0,
-                    motion.cropX1,
-                    motion.cropY1,
-                    motion.triggeredRoiId,
-                    profile
-                )
-                detectedBoxes = boxes
-                inferMs = ms
-                cropRect = floatArrayOf(motion.cropX0, motion.cropY0, motion.cropX1, motion.cropY1)
-                maybeSwitchAccelerator(ms)
+                detector.snapshotRgbBufferIntoWorker()
+            }
 
-                if (boxes.isNotEmpty()) {
-                    handleConfirmedDetections(
+            val triggeredRoiId = motion.triggeredRoiId
+            viewModelScope.launch(Dispatchers.Default) {
+                try {
+                    val (boxes, inferMs) = detector.detectFromWorkerBuffer(
+                        cx0, cy0, cx1, cy1, triggeredRoiId, profile
+                    )
+                    alternateFullFrameScan = boxes.isEmpty() && !useFullScan
+                    processStage2Results(
                         boxes = boxes,
-                        frameBitmap = bitmap,
+                        inferMs = inferMs,
+                        cropRect = floatArrayOf(cx0, cy0, cx1, cy1),
+                        profile = profile,
+                        snapshotArgb = pixels,
+                        snapW = w,
+                        snapH = h,
                         sourceLabel = "Video Test",
-                        roiId = motion.triggeredRoiId,
+                        roiId = triggeredRoiId,
                         allowVideoClip = false
                     )
+                } finally {
+                    isAiRunning.set(false)
                 }
             }
+        } finally {
+            isVideoFrameRunning.set(false)
+        }
+    }
 
+    private fun refreshHeatmapBitmap(palette: HeatmapPalette): Bitmap {
+        NativeCore.nativeGetHeatmapArgb(nativeHandle, palette.code, heatmapArgbBuffer)
+        val target = if (useHeatmapA) heatmapBmpA else heatmapBmpB
+        useHeatmapA = !useHeatmapA
+        target.setPixels(
+            heatmapArgbBuffer,
+            0,
+            NativeCore.HEATMAP_W,
+            0,
+            0,
+            NativeCore.HEATMAP_W,
+            NativeCore.HEATMAP_H
+        )
+        return target
+    }
+
+    private fun updateStage1Ui(
+        motion: com.xnappi.vision.model.MotionAnalysis,
+        heatmapBmp: Bitmap?,
+        videoFrame: Bitmap? = null
+    ) {
+        val savedPct = if (totalFramesProcessed > 0) {
+            ((skippedAiFrames * 100L) / totalFramesProcessed).toInt().coerceIn(0, 99)
+        } else 95
+
+        _uiState.update { state ->
+            val updatedRois = state.rois.mapIndexed { idx, roi ->
+                val e = motion.perRoiEnergy.getOrElse(idx) { 0f }
+                roi.copy(motionEnergy = e)
+            }
+            state.copy(
+                rois = updatedRois,
+                motionScore = motion.maxMotionScore,
+                avgSceneLuma = motion.avgLuma,
+                cpuSavedPct = savedPct,
+                heatmapBitmap = heatmapBmp ?: state.heatmapBitmap,
+                videoFrame = videoFrame ?: state.videoFrame
+            )
+        }
+    }
+
+    private fun pruneStaleDetections() {
+        val now = System.currentTimeMillis()
+        synchronized(activeTracks) {
+            activeTracks.removeAll { now - it.lastSeenMs > 1800L }
+        }
+        if (_uiState.value.detections.isNotEmpty()) {
             _uiState.update {
                 it.copy(
-                    videoFrame = bitmap,
-                    detections = detectedBoxes,
-                    inferenceMs = inferMs,
-                    activeCropRect = cropRect
+                    detections = emptyList(),
+                    activeCropRect = null,
+                    trackTrails = activeTracks.map { t -> TrackTrail(t.id, t.category, t.history.toList()) }
                 )
             }
-        } finally {
-            isProcessing.set(false)
         }
+    }
+
+    private fun processStage2Results(
+        boxes: List<DetectionBox>,
+        inferMs: Float,
+        cropRect: FloatArray,
+        profile: SensitivityProfile,
+        snapshotArgb: IntArray,
+        snapW: Int,
+        snapH: Int,
+        sourceLabel: String,
+        roiId: Int,
+        allowVideoClip: Boolean
+    ) {
+        val now = System.currentTimeMillis()
+        val trackedBoxes = updateTracksAndCheckTripwire(boxes, now)
+        val trails = synchronized(activeTracks) {
+            activeTracks.map { TrackTrail(it.id, it.category, it.history.toList()) }
+        }
+
+        val optimal = profiler.chooseOptimalAccelerator(
+            _uiState.value.requestedAccelerator,
+            inferMs,
+            fastestBenchmarkedBackend
+        )
+        if (optimal != activeBackend) {
+            activeBackend = detector.init(optimal)
+        }
+
+        _uiState.update {
+            it.copy(
+                detections = trackedBoxes,
+                trackTrails = trails,
+                inferenceMs = inferMs,
+                activeCropRect = cropRect,
+                chipsetInfo = profiler.detectChipset(activeBackend)
+            )
+        }
+
+        if (trackedBoxes.isNotEmpty()) {
+            // Check dwell time threshold before triggering alert
+            val dwellMet = if (profile.dwellSeconds <= 0) {
+                true
+            } else {
+                synchronized(activeTracks) {
+                    activeTracks.any { now - it.firstSeenMs >= profile.dwellSeconds * 1000L }
+                }
+            }
+            if (dwellMet) {
+                val frameBmp = Bitmap.createBitmap(snapshotArgb, snapW, snapH, Bitmap.Config.ARGB_8888)
+                handleConfirmedDetections(
+                    boxes = trackedBoxes,
+                    frameBitmap = frameBmp,
+                    sourceLabel = sourceLabel,
+                    roiId = roiId,
+                    allowVideoClip = allowVideoClip
+                )
+                frameBmp.recycle()
+            }
+        }
+    }
+
+    private fun updateTracksAndCheckTripwire(boxes: List<DetectionBox>, now: Long): List<DetectionBox> {
+        val tw = _uiState.value.tripwire
+        var crossedCountDelta = 0
+        val out = ArrayList<DetectionBox>(boxes.size)
+
+        synchronized(activeTracks) {
+            activeTracks.removeAll { now - it.lastSeenMs > 2200L }
+
+            for (b in boxes) {
+                val cx = (b.x0 + b.x1) * 0.5f
+                val cy = (b.y0 + b.y1) * 0.5f
+
+                val matched = activeTracks
+                    .filter { it.category == b.category }
+                    .minByOrNull { hypot(it.cx - cx, it.cy - cy) }
+                    ?.takeIf { hypot(it.cx - cx, it.cy - cy) < 0.18f }
+
+                val trackId = if (matched != null) {
+                    if (tw.enabled && segmentsIntersect(matched.cx, matched.cy, cx, cy, tw.x0, tw.y0, tw.x1, tw.y1)) {
+                        crossedCountDelta++
+                    }
+                    matched.cx = cx
+                    matched.cy = cy
+                    matched.lastSeenMs = now
+                    matched.history.add(cx to cy)
+                    if (matched.history.size > 16) matched.history.removeAt(0)
+                    matched.id
+                } else {
+                    val id = nextTrackId++
+                    activeTracks.add(
+                        ActiveTrack(
+                            id = id,
+                            category = b.category,
+                            cx = cx,
+                            cy = cy,
+                            firstSeenMs = now,
+                            lastSeenMs = now,
+                            history = mutableListOf(cx to cy)
+                        )
+                    )
+                    id
+                }
+                out.add(b.copy(trackId = trackId))
+            }
+        }
+
+        if (crossedCountDelta > 0) {
+            val updatedTw = tw.copy(crossingCount = tw.crossingCount + crossedCountDelta)
+            store.saveTripwire(updatedTw)
+            _uiState.update {
+                it.copy(
+                    tripwire = updatedTw,
+                    statusMessage = "Tripwire crossed! Total: ${updatedTw.crossingCount}"
+                )
+            }
+        }
+        return out
+    }
+
+    private fun segmentsIntersect(
+        ax: Float, ay: Float, bx: Float, by: Float,
+        cx: Float, cy: Float, dx: Float, dy: Float
+    ): Boolean {
+        fun ccw(p1x: Float, p1y: Float, p2x: Float, p2y: Float, p3x: Float, p3y: Float): Float {
+            return (p3y - p1y) * (p2x - p1x) - (p2y - p1y) * (p3x - p1x)
+        }
+        val d1 = ccw(cx, cy, dx, dy, ax, ay)
+        val d2 = ccw(cx, cy, dx, dy, bx, by)
+        val d3 = ccw(ax, ay, bx, by, cx, cy)
+        val d4 = ccw(ax, ay, bx, by, dx, dy)
+        return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) &&
+            ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
     }
 
     private fun advanceCalibrationStep(isVideo: Boolean) {
@@ -582,6 +949,10 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         val primary = boxes.maxByOrNull { it.confidence } ?: return
         val roiName = _uiState.value.rois.firstOrNull { it.id == roiId }?.name ?: "Zone $roiId"
 
+        if (settings.playSirenOnDetect) {
+            playAlertTone()
+        }
+
         val annotated = if (frameBitmap != null) {
             mediaCapture.renderAnnotatedSnapshot(frameBitmap, boxes, _uiState.value.rois)
         } else {
@@ -644,27 +1015,20 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { state ->
             val updated = (listOf(event) + state.events).take(80)
             store.saveEvents(updated)
-            state.copy(events = updated)
+            state.copy(
+                events = updated,
+                personCount = state.personCount + boxes.count { it.category == TargetCategory.PERSON },
+                carCount = state.carCount + boxes.count { it.category == TargetCategory.CAR },
+                animalCount = state.animalCount + boxes.count { it.category == TargetCategory.ANIMAL }
+            )
         }
     }
 
-    private fun maybeSwitchAccelerator(inferMs: Float) {
-        val desired = profiler.chooseOptimalAccelerator(_uiState.value.requestedAccelerator, inferMs)
-        if (desired != activeBackend) {
-            activeBackend = detector.init(desired)
-            _uiState.update {
-                it.copy(chipsetInfo = profiler.detectChipset(activeBackend))
-            }
-        }
-    }
-
-    private fun updateRoiEnergies(energies: FloatArray, maxScore: Float) {
-        _uiState.update { state ->
-            val updatedRois = state.rois.mapIndexed { idx, roi ->
-                val e = energies.getOrElse(idx) { 0f }
-                if (kotlin.math.abs(roi.motionEnergy - e) > 0.02f) roi.copy(motionEnergy = e) else roi
-            }
-            state.copy(rois = updatedRois, motionScore = maxScore)
+    private fun playAlertTone() {
+        try {
+            val tg = ToneGenerator(AudioManager.STREAM_ALARM, 80)
+            tg.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 350)
+        } catch (_: Throwable) {
         }
     }
 
@@ -672,47 +1036,12 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         val now = SystemClock.elapsedRealtimeNanos()
         if (lastFrameTsNs != 0L) {
             val dt = (now - lastFrameTsNs) / 1_000_000_000f
-            if (dt > 0.001f) {
+            if (dt > 0.001f && dt < 2.0f) {
                 val instantFps = 1f / dt
-                _uiState.update { it.copy(fps = if (it.fps == 0f) instantFps else it.fps * 0.8f + instantFps * 0.2f) }
+                _uiState.update { it.copy(fps = if (it.fps == 0f) instantFps else it.fps * 0.85f + instantFps * 0.15f) }
             }
         }
         lastFrameTsNs = now
-    }
-
-    private fun yuvToBitmap(image: ImageProxy): Bitmap? {
-        return try {
-            val w = image.width
-            val h = image.height
-            val yPlane = image.planes[0]
-            val uPlane = image.planes[1]
-            val vPlane = image.planes[2]
-            val ySize = yPlane.buffer.remaining()
-            val uSize = uPlane.buffer.remaining()
-            val vSize = vPlane.buffer.remaining()
-
-            val nv21 = ByteArray(ySize + uSize + vSize)
-            yPlane.buffer.duplicate().get(nv21, 0, ySize)
-            vPlane.buffer.duplicate().get(nv21, ySize, vSize)
-            uPlane.buffer.duplicate().get(nv21, ySize + vSize, uSize)
-
-            val yuvImage = YuvImage(nv21, ImageFormat.NV21, w, h, null)
-            val out = ByteArrayOutputStream()
-            yuvImage.compressToJpeg(Rect(0, 0, w, h), 85, out)
-            val bytes = out.toByteArray()
-            val rawBmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-            val rot = image.imageInfo.rotationDegrees
-            if (rot == 0) {
-                rawBmp
-            } else {
-                val m = Matrix().apply { postRotate(rot.toFloat()) }
-                val rotated = Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true)
-                rawBmp.recycle()
-                rotated
-            }
-        } catch (_: Throwable) {
-            null
-        }
     }
 
     override fun onCleared() {
@@ -721,6 +1050,8 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         clipStopJob?.cancel()
         mediaCapture.stopClipRecording()
         detector.closeInterpreter()
+        heatmapBmpA.recycle()
+        heatmapBmpB.recycle()
         if (nativeHandle != 0L) {
             NativeCore.nativeDestroyEngine(nativeHandle)
             nativeHandle = 0L

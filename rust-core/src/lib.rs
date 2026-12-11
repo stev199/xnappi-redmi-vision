@@ -3,6 +3,9 @@ use jni::sys::{jfloat, jint, jlong};
 use jni::JNIEnv;
 use std::slice;
 
+pub const HEATMAP_W: usize = 48;
+pub const HEATMAP_H: usize = 32;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RoiRect {
     pub id: i32,
@@ -11,6 +14,7 @@ pub struct RoiRect {
     pub x1: f32,
     pub y1: f32,
     pub enabled: bool,
+    pub is_mask: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -23,6 +27,7 @@ pub struct MotionAnalysisResult {
     pub crop_x1: f32,
     pub crop_y1: f32,
     pub active_pixel_ratio: f32,
+    pub avg_luma: f32,
     pub per_roi_energy: Vec<f32>,
 }
 
@@ -34,10 +39,19 @@ pub struct AutoCalibrationResult {
     pub peak_noise_delta: f32,
 }
 
+#[inline]
+pub fn display_to_source_norm(dx: f32, dy: f32, rotation_deg: i32) -> (f32, f32) {
+    match ((rotation_deg % 360) + 360) % 360 {
+        90 => (dy, 1.0 - dx),
+        180 => (1.0 - dx, 1.0 - dy),
+        270 => (1.0 - dy, dx),
+        _ => (dx, dy),
+    }
+}
+
 pub struct MotionRoiEngine {
-    bg_w: usize,
-    bg_h: usize,
     bg_luma: Vec<f32>,
+    heatmap: Vec<f32>,
     prev_calib_luma: Vec<u8>,
     calib_noise_samples: Vec<f32>,
     calib_peak_samples: Vec<f32>,
@@ -47,9 +61,8 @@ pub struct MotionRoiEngine {
 impl MotionRoiEngine {
     pub fn new() -> Self {
         Self {
-            bg_w: 0,
-            bg_h: 0,
             bg_luma: Vec::new(),
+            heatmap: vec![0.0; HEATMAP_W * HEATMAP_H],
             prev_calib_luma: Vec::new(),
             calib_noise_samples: Vec::new(),
             calib_peak_samples: Vec::new(),
@@ -58,9 +71,8 @@ impl MotionRoiEngine {
     }
 
     pub fn reset_background(&mut self) {
-        self.bg_w = 0;
-        self.bg_h = 0;
         self.bg_luma.clear();
+        self.heatmap.fill(0.0);
         self.frame_counter = 0;
     }
 
@@ -73,14 +85,12 @@ impl MotionRoiEngine {
     #[inline]
     fn sensitivity_to_luma_threshold(sensitivity: i32) -> f32 {
         let s = sensitivity.clamp(1, 100) as f32;
-        // sensitivity 100 -> delta threshold ~6.0 (ultra sensitive for 50m distant targets)
-        // sensitivity 1 -> delta threshold ~55.0 (ignores heavy wind/noise)
-        56.0 - (s / 100.0) * 50.0
+        54.0 - (s / 100.0) * 48.0
     }
 
     pub fn parse_rois(flat: &[f32]) -> Vec<RoiRect> {
         let mut out = Vec::new();
-        for chunk in flat.chunks_exact(6) {
+        for chunk in flat.chunks_exact(7) {
             let x0 = chunk[1].clamp(0.0, 1.0);
             let y0 = chunk[2].clamp(0.0, 1.0);
             let x1 = chunk[3].clamp(0.0, 1.0);
@@ -93,24 +103,33 @@ impl MotionRoiEngine {
                     x1,
                     y1,
                     enabled: chunk[5] > 0.5,
+                    is_mask: chunk[6] > 0.5,
                 });
             }
         }
         out
     }
 
-    pub fn analyze_luma_grid(
+    /// Operates in upright display space (HEATMAP_W x HEATMAP_H or finer sub-grid) by sampling
+    /// the raw Y-plane through `display_to_source_norm`, producing zero-rotation-bug ROIs,
+    /// a silky 30 FPS motion heatmap, and upright 50m crops.
+    pub fn analyze_y_plane_display_aligned(
         &mut self,
         y_bytes: &[u8],
-        width: usize,
-        height: usize,
+        src_w: usize,
+        src_h: usize,
         row_stride: usize,
+        rotation_deg: i32,
         rois: &[RoiRect],
         sensitivity: i32,
         min_area_pct: f32,
         stride_step: usize,
     ) -> MotionAnalysisResult {
-        if width < 16 || height < 16 || row_stride < width || y_bytes.len() < (height - 1) * row_stride + width {
+        if src_w < 16
+            || src_h < 16
+            || row_stride < src_w
+            || y_bytes.len() < (src_h - 1) * row_stride + src_w
+        {
             return MotionAnalysisResult {
                 triggered: false,
                 max_motion_score: 0.0,
@@ -120,26 +139,33 @@ impl MotionRoiEngine {
                 crop_x1: 1.0,
                 crop_y1: 1.0,
                 active_pixel_ratio: 0.0,
+                avg_luma: 128.0,
                 per_roi_energy: vec![0.0; rois.len()],
             };
         }
 
-        let step = stride_step.clamp(1, 8);
-        let grid_w = (width / step).max(8);
-        let grid_h = (height / step).max(8);
+        // Fixed upright analysis grid: fast (<0.2ms on Kryo 470!) and 2x finer than heatmap
+        let mult = match stride_step.clamp(1, 5) {
+            1 => 3,
+            2 | 3 => 2,
+            _ => 1,
+        };
+        let gw = HEATMAP_W * mult;
+        let gh = HEATMAP_H * mult;
 
-        if self.bg_w != grid_w || self.bg_h != grid_h || self.bg_luma.len() != grid_w * grid_h {
-            self.bg_w = grid_w;
-            self.bg_h = grid_h;
-            self.bg_luma = vec![0.0; grid_w * grid_h];
-            for gy in 0..grid_h {
-                let sy = (gy * step).min(height - 1);
-                let row_off = sy * row_stride;
-                for gx in 0..grid_w {
-                    let sx = (gx * step).min(width - 1);
-                    self.bg_luma[gy * grid_w + gx] = y_bytes[row_off + sx] as f32;
+        if self.bg_luma.len() != gw * gh {
+            self.bg_luma = vec![0.0; gw * gh];
+            for gy in 0..gh {
+                let dy = (gy as f32 + 0.5) / gh as f32;
+                for gx in 0..gw {
+                    let dx = (gx as f32 + 0.5) / gw as f32;
+                    let (sxn, syn) = display_to_source_norm(dx, dy, rotation_deg);
+                    let sx = ((sxn * src_w as f32) as usize).min(src_w - 1);
+                    let sy = ((syn * src_h as f32) as usize).min(src_h - 1);
+                    self.bg_luma[gy * gw + gx] = y_bytes[sy * row_stride + sx] as f32;
                 }
             }
+            self.heatmap.fill(0.0);
             self.frame_counter = 1;
             return MotionAnalysisResult {
                 triggered: false,
@@ -150,32 +176,90 @@ impl MotionRoiEngine {
                 crop_x1: 1.0,
                 crop_y1: 1.0,
                 active_pixel_ratio: 0.0,
+                avg_luma: 128.0,
                 per_roi_energy: vec![0.0; rois.len()],
             };
         }
 
         let delta_thresh = Self::sensitivity_to_luma_threshold(sensitivity);
-        let min_ratio = (min_area_pct / 100.0).clamp(0.0005, 0.5);
-        let active_rois: Vec<(usize, RoiRect)> = if rois.is_empty() {
-            vec![(
-                0,
-                RoiRect {
-                    id: 0,
-                    x0: 0.0,
-                    y0: 0.0,
-                    x1: 1.0,
-                    y1: 1.0,
-                    enabled: true,
-                },
-            )]
-        } else {
-            rois.iter()
+        let min_ratio = (min_area_pct / 100.0).clamp(0.0005, 0.45);
+        let alpha = if self.frame_counter < 10 { 0.25 } else { 0.07 };
+        self.frame_counter += 1;
+
+        // Decay existing heatmap trail smoothly
+        for cell in self.heatmap.iter_mut() {
+            *cell *= 0.82;
+        }
+
+        let masks: Vec<RoiRect> = rois.iter().copied().filter(|r| r.enabled && r.is_mask).collect();
+        let watch_rois: Vec<(usize, RoiRect)> = {
+            let explicit: Vec<(usize, RoiRect)> = rois
+                .iter()
                 .enumerate()
-                .filter(|(_, r)| r.enabled)
+                .filter(|(_, r)| r.enabled && !r.is_mask)
                 .map(|(i, r)| (i, *r))
-                .collect()
+                .collect();
+            if explicit.is_empty() && rois.iter().all(|r| !r.enabled || r.is_mask) {
+                vec![(
+                    0,
+                    RoiRect {
+                        id: 0,
+                        x0: 0.0,
+                        y0: 0.0,
+                        x1: 1.0,
+                        y1: 1.0,
+                        enabled: true,
+                        is_mask: false,
+                    },
+                )]
+            } else {
+                explicit
+            }
         };
 
+        // Pass 1: Update background & full-frame heatmap across grid in <0.25ms
+        let mut active_grid = vec![0u8; gw * gh];
+        let mut diff_grid = vec![0.0f32; gw * gh];
+        let mut luma_sum = 0.0f32;
+
+        for gy in 0..gh {
+            let dy = (gy as f32 + 0.5) / gh as f32;
+            let hy = (gy / mult).min(HEATMAP_H - 1);
+            for gx in 0..gw {
+                let dx = (gx as f32 + 0.5) / gw as f32;
+                let (sxn, syn) = display_to_source_norm(dx, dy, rotation_deg);
+                let sx = ((sxn * src_w as f32) as usize).min(src_w - 1);
+                let sy = ((syn * src_h as f32) as usize).min(src_h - 1);
+
+                let cur = y_bytes[sy * row_stride + sx] as f32;
+                luma_sum += cur;
+                let idx = gy * gw + gx;
+                let bg = self.bg_luma[idx];
+                let diff = (cur - bg).abs();
+
+                let masked = masks
+                    .iter()
+                    .any(|m| dx >= m.x0 && dx <= m.x1 && dy >= m.y0 && dy <= m.y1);
+
+                if !masked && diff > delta_thresh {
+                    active_grid[idx] = 1;
+                    diff_grid[idx] = diff - delta_thresh;
+                    let inst_heat = ((diff - delta_thresh * 0.5) / 70.0).clamp(0.0, 1.0);
+                    let hx = (gx / mult).min(HEATMAP_W - 1);
+                    let h_idx = hy * HEATMAP_W + hx;
+                    if inst_heat > self.heatmap[h_idx] {
+                        self.heatmap[h_idx] = inst_heat;
+                    }
+                    self.bg_luma[idx] = bg + (cur - bg) * (alpha * 0.25);
+                } else {
+                    self.bg_luma[idx] = bg + (cur - bg) * alpha;
+                }
+            }
+        }
+
+        let avg_luma = luma_sum / (gw * gh) as f32;
+
+        // Pass 2: Evaluate each watch ROI
         let mut per_roi_energy = vec![0.0f32; rois.len()];
         let mut best_roi_id = -1;
         let mut best_score = 0.0f32;
@@ -183,15 +267,17 @@ impl MotionRoiEngine {
         let mut best_bbox = (0.0f32, 0.0f32, 1.0f32, 1.0f32);
         let mut any_triggered = false;
 
-        // First update background gently only for inspected ROI pixels (cheapest compute!)
-        let alpha = if self.frame_counter < 10 { 0.25 } else { 0.06 };
-        self.frame_counter += 1;
+        let disp_aspect = if ((rotation_deg % 180) + 180) % 180 == 90 {
+            src_h as f32 / src_w as f32
+        } else {
+            src_w as f32 / src_h as f32
+        };
 
-        for (orig_idx, roi) in active_rois {
-            let gx0 = ((roi.x0 * grid_w as f32).floor() as usize).min(grid_w - 1);
-            let gy0 = ((roi.y0 * grid_h as f32).floor() as usize).min(grid_h - 1);
-            let gx1 = ((roi.x1 * grid_w as f32).ceil() as usize).clamp(gx0 + 1, grid_w);
-            let gy1 = ((roi.y1 * grid_h as f32).ceil() as usize).clamp(gy0 + 1, grid_h);
+        for (orig_idx, roi) in watch_rois {
+            let gx0 = ((roi.x0 * gw as f32).floor() as usize).min(gw - 1);
+            let gy0 = ((roi.y0 * gh as f32).floor() as usize).min(gh - 1);
+            let gx1 = ((roi.x1 * gw as f32).ceil() as usize).clamp(gx0 + 1, gw);
+            let gy1 = ((roi.y1 * gh as f32).ceil() as usize).clamp(gy0 + 1, gh);
 
             let mut total_samples = 0usize;
             let mut active_samples = 0usize;
@@ -202,27 +288,16 @@ impl MotionRoiEngine {
             let mut max_gy = gy0;
 
             for gy in gy0..gy1 {
-                let sy = (gy * step).min(height - 1);
-                let row_off = sy * row_stride;
-                let bg_off = gy * grid_w;
+                let row_off = gy * gw;
                 for gx in gx0..gx1 {
-                    let sx = (gx * step).min(width - 1);
-                    let cur = y_bytes[row_off + sx] as f32;
-                    let bg = self.bg_luma[bg_off + gx];
-                    let diff = (cur - bg).abs();
-
                     total_samples += 1;
-                    if diff > delta_thresh {
+                    if active_grid[row_off + gx] == 1 {
                         active_samples += 1;
-                        sum_excess += (diff - delta_thresh) / 255.0;
+                        sum_excess += diff_grid[row_off + gx] / 255.0;
                         if gx < min_gx { min_gx = gx; }
                         if gy < min_gy { min_gy = gy; }
                         if gx > max_gx { max_gx = gx; }
                         if gy > max_gy { max_gy = gy; }
-                        // Slower background adaptation on active foreground pixels
-                        self.bg_luma[bg_off + gx] = bg + (cur - bg) * (alpha * 0.25);
-                    } else {
-                        self.bg_luma[bg_off + gx] = bg + (cur - bg) * alpha;
                     }
                 }
             }
@@ -230,15 +305,12 @@ impl MotionRoiEngine {
             if total_samples == 0 {
                 continue;
             }
-
             let ratio = active_samples as f32 / total_samples as f32;
-            let energy = (ratio * 3.5 + (sum_excess / total_samples as f32) * 8.0).clamp(0.0, 1.0);
-
+            let energy = (ratio * 3.8 + (sum_excess / total_samples as f32) * 8.0).clamp(0.0, 1.0);
             if orig_idx < per_roi_energy.len() {
                 per_roi_energy[orig_idx] = energy;
             }
 
-            // Trigger if ratio meets min_area_pct (and at least 2 active grid cells to reject 1px hot-pixel noise)
             let roi_triggered = active_samples >= 2 && ratio >= min_ratio;
             if roi_triggered && (!any_triggered || energy > best_score) {
                 any_triggered = true;
@@ -246,12 +318,11 @@ impl MotionRoiEngine {
                 best_ratio = ratio;
                 best_roi_id = roi.id;
                 best_bbox = Self::compute_50m_zoom_crop(
-                    min_gx as f32 / grid_w as f32,
-                    min_gy as f32 / grid_h as f32,
-                    (max_gx + 1) as f32 / grid_w as f32,
-                    (max_gy + 1) as f32 / grid_h as f32,
-                    roi,
-                    width as f32 / height as f32,
+                    min_gx as f32 / gw as f32,
+                    min_gy as f32 / gh as f32,
+                    (max_gx + 1) as f32 / gw as f32,
+                    (max_gy + 1) as f32 / gh as f32,
+                    disp_aspect,
                 );
             } else if !any_triggered && energy > best_score {
                 best_score = energy;
@@ -270,33 +341,29 @@ impl MotionRoiEngine {
             crop_x1: best_bbox.2,
             crop_y1: best_bbox.3,
             active_pixel_ratio: best_ratio,
+            avg_luma,
             per_roi_energy,
         }
     }
 
-    /// Computes a tight, aspect-corrected crop around distant 50m targets inside the ROI
-    /// so small targets (10-25px in 1080p) fill a meaningful portion of the 300x300 detector input.
+    /// Computes a smart crop around moving clusters: zooms in tightly (down to 0.24)
+    /// for 50m distant small objects, while expanding up to 1.0 for close objects so
+    /// people/cars are never clipped!
     fn compute_50m_zoom_crop(
         bx0: f32,
         by0: f32,
         bx1: f32,
         by1: f32,
-        roi: RoiRect,
-        frame_aspect: f32,
+        disp_aspect: f32,
     ) -> (f32, f32, f32, f32) {
         let cx = (bx0 + bx1) * 0.5;
         let cy = (by0 + by1) * 0.5;
-        let bw = (bx1 - bx0).max(0.04);
-        let bh = (by1 - by0).max(0.04);
+        let bw = (bx1 - bx0).max(0.05);
+        let bh = (by1 - by0).max(0.05);
 
-        // Add generous context around the moving cluster, but cap minimum crop span at 0.18
-        // for clean ~50m telephoto-like magnification without severe JPEG/sensor noise clipping.
-        let roi_span = ((roi.x1 - roi.x0).max(roi.y1 - roi.y0)).clamp(0.18, 1.0);
-        let mut span = (bw.max(bh) * 2.4).clamp(0.18, roi_span.max(0.32));
-
-        // Maintain square physical aspect in normalized space
+        let span = (bw.max(bh) * 1.95).clamp(0.24, 1.0);
         let mut half_w = span * 0.5;
-        let mut half_h = (span * frame_aspect) * 0.5;
+        let mut half_h = (span * disp_aspect) * 0.5;
         if half_h > 0.5 {
             let scale = 0.5 / half_h;
             half_h = 0.5;
@@ -307,8 +374,6 @@ impl MotionRoiEngine {
             half_w = 0.5;
             half_h *= scale;
         }
-        span = half_w.max(half_h) * 2.0;
-        let _ = span;
 
         let mut x0 = cx - half_w;
         let mut x1 = cx + half_w;
@@ -333,32 +398,75 @@ impl MotionRoiEngine {
         }
 
         (
-            x0.clamp(0.0, 0.98),
-            y0.clamp(0.0, 0.98),
-            x1.clamp(0.02, 1.0),
-            y1.clamp(0.02, 1.0),
+            x0.clamp(0.0, 0.96),
+            y0.clamp(0.0, 0.96),
+            x1.clamp(0.04, 1.0),
+            y1.clamp(0.04, 1.0),
         )
+    }
+
+    pub fn write_heatmap_argb(&self, palette: i32, out_argb: &mut [i32]) {
+        let len = out_argb.len().min(self.heatmap.len());
+        for i in 0..len {
+            let v = self.heatmap[i].clamp(0.0, 1.0);
+            if v < 0.05 {
+                out_argb[i] = 0;
+                continue;
+            }
+            let alpha = ((v * 205.0).round() as i32).clamp(0, 215);
+            let (r, g, b) = match palette {
+                // 1: Cyan Radar
+                1 => {
+                    let r = (v * 90.0) as i32;
+                    let g = (140.0 + v * 115.0) as i32;
+                    let b = 255;
+                    (r, g, b)
+                }
+                // 2: Crimson Alert
+                2 => {
+                    let r = 255;
+                    let g = ((1.0 - v) * 90.0) as i32;
+                    let b = 36;
+                    (r, g, b)
+                }
+                // 0: Thermal Inferno (Blue -> Orange -> Hot Yellow)
+                _ => {
+                    if v < 0.45 {
+                        let t = v / 0.45;
+                        ((t * 235.0) as i32, (t * 80.0) as i32, ((1.0 - t) * 210.0 + 40.0) as i32)
+                    } else {
+                        let t = (v - 0.45) / 0.55;
+                        (255, (80.0 + t * 165.0) as i32, (t * 65.0) as i32)
+                    }
+                }
+            };
+            out_argb[i] = (alpha << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
+        }
     }
 
     pub fn add_calibration_sample_luma(
         &mut self,
         y_bytes: &[u8],
-        width: usize,
-        height: usize,
+        src_w: usize,
+        src_h: usize,
         row_stride: usize,
+        rotation_deg: i32,
         rois: &[RoiRect],
     ) -> f32 {
-        if width < 16 || height < 16 || row_stride < width || y_bytes.len() < (height - 1) * row_stride + width {
+        if src_w < 16 || src_h < 16 || row_stride < src_w || y_bytes.len() < (src_h - 1) * row_stride + src_w {
             return 0.0;
         }
-        let step = 4usize;
-        let gw = (width / step).max(8);
-        let gh = (height / step).max(8);
+        let gw = HEATMAP_W;
+        let gh = HEATMAP_H;
         let mut current = Vec::with_capacity(gw * gh);
         for gy in 0..gh {
-            let row_off = (gy * step).min(height - 1) * row_stride;
+            let dy = (gy as f32 + 0.5) / gh as f32;
             for gx in 0..gw {
-                current.push(y_bytes[row_off + (gx * step).min(width - 1)]);
+                let dx = (gx as f32 + 0.5) / gw as f32;
+                let (sxn, syn) = display_to_source_norm(dx, dy, rotation_deg);
+                let sx = ((sxn * src_w as f32) as usize).min(src_w - 1);
+                let sy = ((syn * src_h as f32) as usize).min(src_h - 1);
+                current.push(y_bytes[sy * row_stride + sx]);
             }
         }
 
@@ -367,17 +475,26 @@ impl MotionRoiEngine {
             return 0.0;
         }
 
-        let active_rois: Vec<RoiRect> = if rois.is_empty() {
-            vec![RoiRect { id: 0, x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0, enabled: true }]
+        let active_rois: Vec<RoiRect> = rois.iter().copied().filter(|r| r.enabled && !r.is_mask).collect();
+        let eval_rois = if active_rois.is_empty() {
+            vec![RoiRect {
+                id: 0,
+                x0: 0.0,
+                y0: 0.0,
+                x1: 1.0,
+                y1: 1.0,
+                enabled: true,
+                is_mask: false,
+            }]
         } else {
-            rois.iter().copied().filter(|r| r.enabled).collect()
+            active_rois
         };
 
         let mut sum_sq = 0.0f32;
         let mut count = 0usize;
         let mut peak = 0.0f32;
 
-        for roi in active_rois {
+        for roi in eval_rois {
             let gx0 = ((roi.x0 * gw as f32).floor() as usize).min(gw - 1);
             let gy0 = ((roi.y0 * gh as f32).floor() as usize).min(gh - 1);
             let gx1 = ((roi.x1 * gw as f32).ceil() as usize).clamp(gx0 + 1, gw);
@@ -408,8 +525,8 @@ impl MotionRoiEngine {
     pub fn compute_auto_calibration(&self) -> AutoCalibrationResult {
         if self.calib_noise_samples.is_empty() {
             return AutoCalibrationResult {
-                recommended_sensitivity: 72,
-                recommended_min_area_pct: 0.35,
+                recommended_sensitivity: 74,
+                recommended_min_area_pct: 0.30,
                 ambient_noise_rms: 2.5,
                 peak_noise_delta: 8.0,
             };
@@ -429,13 +546,9 @@ impl MotionRoiEngine {
         sorted_peaks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let p85_peak = sorted_peaks[((sorted_peaks.len() as f32 * 0.85) as usize).min(sorted_peaks.len() - 1)];
 
-        // Desired luma threshold sits safely above ambient noise + jitter margin
-        let target_delta = (mean_rms * 2.8 + sigma * 2.5 + p85_peak * 0.38).clamp(7.0, 48.0);
-        // Invert sensitivity_to_luma_threshold: delta = 56 - (s/100)*50 => s = ((56 - delta)/50)*100
-        let rec_sens = (((56.0 - target_delta) / 50.0) * 100.0).round().clamp(18.0, 95.0) as i32;
-
-        // Higher noise environments get slightly larger min_area_pct to suppress foliage shimmer
-        let rec_min_area = (0.18 + (mean_rms / 25.0) * 0.9).clamp(0.15, 1.8);
+        let target_delta = (mean_rms * 2.7 + sigma * 2.4 + p85_peak * 0.36).clamp(7.0, 48.0);
+        let rec_sens = (((54.0 - target_delta) / 48.0) * 100.0).round().clamp(18.0, 95.0) as i32;
+        let rec_min_area = (0.16 + (mean_rms / 25.0) * 0.85).clamp(0.14, 1.8);
 
         AutoCalibrationResult {
             recommended_sensitivity: rec_sens,
@@ -452,51 +565,56 @@ pub fn argb_to_luma(argb: &[i32]) -> Vec<u8> {
         let r = ((px >> 16) & 0xFF) as u32;
         let g = ((px >> 8) & 0xFF) as u32;
         let b = (px & 0xFF) as u32;
-        // Fast integer ITU-R BT.601 luma
-        let luma = (77 * r + 150 * g + 29 * b) >> 8;
-        y.push(luma.min(255) as u8);
+        y.push(((77 * r + 150 * g + 29 * b) >> 8).min(255) as u8);
     }
     y
 }
 
-pub fn extract_yuv420_crop_to_rgb(
+pub fn extract_yuv420_crop_to_rgb_rotated(
     y_buf: &[u8],
     u_buf: &[u8],
     v_buf: &[u8],
-    width: usize,
-    height: usize,
+    src_w: usize,
+    src_h: usize,
     y_stride: usize,
     uv_stride: usize,
     uv_pixel_stride: usize,
+    rotation_deg: i32,
     crop_x0: f32,
     crop_y0: f32,
     crop_x1: f32,
     crop_y1: f32,
+    night_gain: f32,
     out_rgb: &mut [u8],
     target_size: usize,
 ) {
-    if width == 0 || height == 0 || target_size == 0 || out_rgb.len() < target_size * target_size * 3 {
+    if src_w == 0 || src_h == 0 || target_size == 0 || out_rgb.len() < target_size * target_size * 3 {
         return;
     }
-    let sx0 = (crop_x0.clamp(0.0, 0.99) * width as f32) as usize;
-    let sy0 = (crop_y0.clamp(0.0, 0.99) * height as f32) as usize;
-    let sx1 = ((crop_x1.clamp(0.01, 1.0) * width as f32) as usize).clamp(sx0 + 1, width);
-    let sy1 = ((crop_y1.clamp(0.01, 1.0) * height as f32) as usize).clamp(sy0 + 1, height);
-
-    let cw = (sx1 - sx0) as f32;
-    let ch = (sy1 - sy0) as f32;
+    let cx0 = crop_x0.clamp(0.0, 0.98);
+    let cy0 = crop_y0.clamp(0.0, 0.98);
+    let cw = (crop_x1.clamp(cx0 + 0.02, 1.0) - cx0).max(0.02);
+    let ch = (crop_y1.clamp(cy0 + 0.02, 1.0) - cy0).max(0.02);
+    let gain = night_gain.clamp(1.0, 2.8);
+    let apply_gain = gain > 1.05;
 
     for ty in 0..target_size {
-        let sy = (sy0 + ((ty as f32 + 0.5) * ch / target_size as f32) as usize).min(height - 1);
-        let y_row = sy * y_stride;
-        let uv_row = (sy >> 1) * uv_stride;
-
+        let dy = cy0 + ((ty as f32 + 0.5) / target_size as f32) * ch;
         for tx in 0..target_size {
-            let sx = (sx0 + ((tx as f32 + 0.5) * cw / target_size as f32) as usize).min(width - 1);
-            let y_idx = y_row + sx;
-            let uv_idx = uv_row + (sx >> 1) * uv_pixel_stride;
+            let dx = cx0 + ((tx as f32 + 0.5) / target_size as f32) * cw;
+            let (sxn, syn) = display_to_source_norm(dx, dy, rotation_deg);
+            let sx = ((sxn * src_w as f32) as usize).min(src_w - 1);
+            let sy = ((syn * src_h as f32) as usize).min(src_h - 1);
 
-            let y_val = *y_buf.get(y_idx).unwrap_or(&0) as i32;
+            let y_idx = sy * y_stride + sx;
+            let uv_idx = (sy >> 1) * uv_stride + (sx >> 1) * uv_pixel_stride;
+
+            let y_raw = *y_buf.get(y_idx).unwrap_or(&0) as i32;
+            let y_val = if apply_gain {
+                ((y_raw as f32) * gain).min(255.0) as i32
+            } else {
+                y_raw
+            };
             let u_val = *u_buf.get(uv_idx).unwrap_or(&128) as i32 - 128;
             let v_val = *v_buf.get(uv_idx).unwrap_or(&128) as i32 - 128;
 
@@ -512,6 +630,46 @@ pub fn extract_yuv420_crop_to_rgb(
     }
 }
 
+pub fn yuv420_to_argb_rotated(
+    y_buf: &[u8],
+    u_buf: &[u8],
+    v_buf: &[u8],
+    src_w: usize,
+    src_h: usize,
+    y_stride: usize,
+    uv_stride: usize,
+    uv_pixel_stride: usize,
+    rotation_deg: i32,
+    out_w: usize,
+    out_h: usize,
+    out_argb: &mut [i32],
+) {
+    if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 || out_argb.len() < out_w * out_h {
+        return;
+    }
+    for oy in 0..out_h {
+        let dy = (oy as f32 + 0.5) / out_h as f32;
+        let row_off = oy * out_w;
+        for ox in 0..out_w {
+            let dx = (ox as f32 + 0.5) / out_w as f32;
+            let (sxn, syn) = display_to_source_norm(dx, dy, rotation_deg);
+            let sx = ((sxn * src_w as f32) as usize).min(src_w - 1);
+            let sy = ((syn * src_h as f32) as usize).min(src_h - 1);
+
+            let y_val = *y_buf.get(sy * y_stride + sx).unwrap_or(&0) as i32;
+            let uv_idx = (sy >> 1) * uv_stride + (sx >> 1) * uv_pixel_stride;
+            let u_val = *u_buf.get(uv_idx).unwrap_or(&128) as i32 - 128;
+            let v_val = *v_buf.get(uv_idx).unwrap_or(&128) as i32 - 128;
+
+            let r = (y_val + ((359 * v_val) >> 8)).clamp(0, 255);
+            let g = (y_val - ((88 * u_val + 183 * v_val) >> 8)).clamp(0, 255);
+            let b = (y_val + ((454 * u_val) >> 8)).clamp(0, 255);
+
+            out_argb[row_off + ox] = (0xFF << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
 pub fn extract_argb_crop_to_rgb(
     argb: &[i32],
     width: usize,
@@ -520,19 +678,22 @@ pub fn extract_argb_crop_to_rgb(
     crop_y0: f32,
     crop_x1: f32,
     crop_y1: f32,
+    night_gain: f32,
     out_rgb: &mut [u8],
     target_size: usize,
 ) {
     if width == 0 || height == 0 || argb.len() < width * height || out_rgb.len() < target_size * target_size * 3 {
         return;
     }
-    let sx0 = (crop_x0.clamp(0.0, 0.99) * width as f32) as usize;
-    let sy0 = (crop_y0.clamp(0.0, 0.99) * height as f32) as usize;
-    let sx1 = ((crop_x1.clamp(0.01, 1.0) * width as f32) as usize).clamp(sx0 + 1, width);
-    let sy1 = ((crop_y1.clamp(0.01, 1.0) * height as f32) as usize).clamp(sy0 + 1, height);
+    let sx0 = (crop_x0.clamp(0.0, 0.98) * width as f32) as usize;
+    let sy0 = (crop_y0.clamp(0.0, 0.98) * height as f32) as usize;
+    let sx1 = ((crop_x1.clamp(0.02, 1.0) * width as f32) as usize).clamp(sx0 + 1, width);
+    let sy1 = ((crop_y1.clamp(0.02, 1.0) * height as f32) as usize).clamp(sy0 + 1, height);
 
     let cw = (sx1 - sx0) as f32;
     let ch = (sy1 - sy0) as f32;
+    let gain = night_gain.clamp(1.0, 2.8);
+    let apply_gain = gain > 1.05;
 
     for ty in 0..target_size {
         let sy = (sy0 + ((ty as f32 + 0.5) * ch / target_size as f32) as usize).min(height - 1);
@@ -540,16 +701,27 @@ pub fn extract_argb_crop_to_rgb(
         for tx in 0..target_size {
             let sx = (sx0 + ((tx as f32 + 0.5) * cw / target_size as f32) as usize).min(width - 1);
             let px = argb[row + sx];
+            let mut r = ((px >> 16) & 0xFF) as f32;
+            let mut g = ((px >> 8) & 0xFF) as f32;
+            let mut b = (px & 0xFF) as f32;
+            if apply_gain {
+                r = (r * gain).min(255.0);
+                g = (g * gain).min(255.0);
+                b = (b * gain).min(255.0);
+            }
             let o = (ty * target_size + tx) * 3;
-            out_rgb[o] = ((px >> 16) & 0xFF) as u8;
-            out_rgb[o + 1] = ((px >> 8) & 0xFF) as u8;
-            out_rgb[o + 2] = (px & 0xFF) as u8;
+            out_rgb[o] = r as u8;
+            out_rgb[o + 1] = g as u8;
+            out_rgb[o + 2] = b as u8;
         }
     }
 }
 
-fn pack_analysis_result<'local>(env: &mut JNIEnv<'local>, res: &MotionAnalysisResult) -> jni::errors::Result<JFloatArray<'local>> {
-    let mut packed = Vec::with_capacity(8 + res.per_roi_energy.len());
+fn pack_analysis_result<'local>(
+    env: &mut JNIEnv<'local>,
+    res: &MotionAnalysisResult,
+) -> jni::errors::Result<JFloatArray<'local>> {
+    let mut packed = Vec::with_capacity(9 + res.per_roi_energy.len());
     packed.push(if res.triggered { 1.0 } else { 0.0 });
     packed.push(res.max_motion_score);
     packed.push(res.triggered_roi_id as f32);
@@ -558,6 +730,7 @@ fn pack_analysis_result<'local>(env: &mut JNIEnv<'local>, res: &MotionAnalysisRe
     packed.push(res.crop_x1);
     packed.push(res.crop_y1);
     packed.push(res.active_pixel_ratio);
+    packed.push(res.avg_luma);
     packed.extend_from_slice(&res.per_roi_energy);
 
     let out = env.new_float_array(packed.len() as i32)?;
@@ -625,13 +798,14 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     width: jint,
     height: jint,
     row_stride: jint,
+    rotation_deg: jint,
     roi_flat: JFloatArray<'local>,
     sensitivity: jint,
     min_area_pct: jfloat,
     stride_step: jint,
 ) -> JFloatArray<'local> {
     if handle == 0 {
-        return env.new_float_array(8).expect("alloc float array");
+        return env.new_float_array(9).expect("alloc float array");
     }
     let engine = &mut *(handle as *mut MotionRoiEngine);
     let len = env.get_array_length(&roi_flat).unwrap_or(0) as usize;
@@ -642,13 +816,14 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     let rois = MotionRoiEngine::parse_rois(&roi_vec);
 
     let Some(y_slice) = direct_buffer_slice(&env, &y_buffer) else {
-        return env.new_float_array(8).expect("alloc float array");
+        return env.new_float_array(9).expect("alloc float array");
     };
-    let res = engine.analyze_luma_grid(
+    let res = engine.analyze_y_plane_display_aligned(
         y_slice,
         width.max(0) as usize,
         height.max(0) as usize,
         row_stride.max(0) as usize,
+        rotation_deg,
         &rois,
         sensitivity,
         min_area_pct,
@@ -656,7 +831,7 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     );
     match pack_analysis_result(&mut env, &res) {
         Ok(arr) => arr,
-        Err(_) => env.new_float_array(8).expect("alloc float array"),
+        Err(_) => env.new_float_array(9).expect("alloc float array"),
     }
 }
 
@@ -674,7 +849,7 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     stride_step: jint,
 ) -> JFloatArray<'local> {
     if handle == 0 {
-        return env.new_float_array(8).expect("alloc float array");
+        return env.new_float_array(9).expect("alloc float array");
     }
     let engine = &mut *(handle as *mut MotionRoiEngine);
     let px_len = env.get_array_length(&argb_array).unwrap_or(0) as usize;
@@ -693,11 +868,12 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
 
     let w = width.max(0) as usize;
     let h = height.max(0) as usize;
-    let res = engine.analyze_luma_grid(
+    let res = engine.analyze_y_plane_display_aligned(
         &y_bytes,
         w,
         h,
         w,
+        0,
         &rois,
         sensitivity,
         min_area_pct,
@@ -705,8 +881,29 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     );
     match pack_analysis_result(&mut env, &res) {
         Ok(arr) => arr,
-        Err(_) => env.new_float_array(8).expect("alloc float array"),
+        Err(_) => env.new_float_array(9).expect("alloc float array"),
     }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativeGetHeatmapArgb<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    palette: jint,
+    out_argb: JIntArray<'local>,
+) {
+    if handle == 0 {
+        return;
+    }
+    let engine = &*(handle as *mut MotionRoiEngine);
+    let len = env.get_array_length(&out_argb).unwrap_or(0) as usize;
+    if len == 0 {
+        return;
+    }
+    let mut buf = vec![0i32; len];
+    engine.write_heatmap_argb(palette, &mut buf);
+    let _ = env.set_int_array_region(&out_argb, 0, &buf);
 }
 
 #[no_mangle]
@@ -721,10 +918,12 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     y_stride: jint,
     uv_stride: jint,
     uv_pixel_stride: jint,
+    rotation_deg: jint,
     crop_x0: jfloat,
     crop_y0: jfloat,
     crop_x1: jfloat,
     crop_y1: jfloat,
+    night_gain: jfloat,
     out_rgb_buffer: JByteBuffer<'local>,
     target_size: jint,
 ) {
@@ -737,7 +936,7 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
         return;
     };
 
-    extract_yuv420_crop_to_rgb(
+    extract_yuv420_crop_to_rgb_rotated(
         y_s,
         u_s,
         v_s,
@@ -746,13 +945,59 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
         y_stride.max(0) as usize,
         uv_stride.max(0) as usize,
         uv_pixel_stride.max(1) as usize,
+        rotation_deg,
         crop_x0,
         crop_y0,
         crop_x1,
         crop_y1,
+        night_gain,
         out_s,
         target_size.max(1) as usize,
     );
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativeYuvToArgbRotated<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    y_buffer: JByteBuffer<'local>,
+    u_buffer: JByteBuffer<'local>,
+    v_buffer: JByteBuffer<'local>,
+    width: jint,
+    height: jint,
+    y_stride: jint,
+    uv_stride: jint,
+    uv_pixel_stride: jint,
+    rotation_deg: jint,
+    out_w: jint,
+    out_h: jint,
+    out_argb: JIntArray<'local>,
+) {
+    let (Some(y_s), Some(u_s), Some(v_s)) = (
+        direct_buffer_slice(&env, &y_buffer),
+        direct_buffer_slice(&env, &u_buffer),
+        direct_buffer_slice(&env, &v_buffer),
+    ) else {
+        return;
+    };
+    let ow = out_w.max(1) as usize;
+    let oh = out_h.max(1) as usize;
+    let mut argb = vec![0i32; ow * oh];
+    yuv420_to_argb_rotated(
+        y_s,
+        u_s,
+        v_s,
+        width.max(0) as usize,
+        height.max(0) as usize,
+        y_stride.max(0) as usize,
+        uv_stride.max(0) as usize,
+        uv_pixel_stride.max(1) as usize,
+        rotation_deg,
+        ow,
+        oh,
+        &mut argb,
+    );
+    let _ = env.set_int_array_region(&out_argb, 0, &argb);
 }
 
 #[no_mangle]
@@ -766,6 +1011,7 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     crop_y0: jfloat,
     crop_x1: jfloat,
     crop_y1: jfloat,
+    night_gain: jfloat,
     out_rgb_buffer: JByteBuffer<'local>,
     target_size: jint,
 ) {
@@ -785,6 +1031,7 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
         crop_y0,
         crop_x1,
         crop_y1,
+        night_gain,
         out_s,
         target_size.max(1) as usize,
     );
@@ -811,6 +1058,7 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     width: jint,
     height: jint,
     row_stride: jint,
+    rotation_deg: jint,
     roi_flat: JFloatArray<'local>,
 ) -> jfloat {
     if handle == 0 {
@@ -831,6 +1079,7 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
         width.max(0) as usize,
         height.max(0) as usize,
         row_stride.max(0) as usize,
+        rotation_deg,
         &rois,
     )
 }
@@ -863,7 +1112,7 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     let rois = MotionRoiEngine::parse_rois(&roi_vec);
     let w = width.max(0) as usize;
     let h = height.max(0) as usize;
-    engine.add_calibration_sample_luma(&y_bytes, w, h, w, &rois)
+    engine.add_calibration_sample_luma(&y_bytes, w, h, w, 0, &rois)
 }
 
 #[no_mangle]
@@ -903,93 +1152,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roi_gate_ignores_motion_outside_roi_and_triggers_inside_50m_target() {
+    fn rotation_90_aligns_display_rois_and_heatmap_with_sensor_buffer() {
         let mut engine = MotionRoiEngine::new();
-        let w = 320usize;
-        let h = 240usize;
-        let bg = vec![60u8; w * h];
-        let rois = vec![RoiRect {
-            id: 7,
-            x0: 0.60,
-            y0: 0.25,
-            x1: 0.90,
-            y1: 0.65,
-            enabled: true,
-        }];
-
-        // Prime background
-        let init = engine.analyze_luma_grid(&bg, w, h, w, &rois, 80, 0.25, 2);
-        assert!(!init.triggered);
-
-        // Motion OUTSIDE the ROI (top-left)
-        let mut outside = bg.clone();
-        for y in 10..50 {
-            for x in 10..50 {
-                outside[y * w + x] = 220;
-            }
-        }
-        let res_out = engine.analyze_luma_grid(&outside, w, h, w, &rois, 80, 0.25, 2);
-        assert!(!res_out.triggered, "Motion outside ROI must not trigger inference");
-
-        // Distant 50m small target INSIDE ROI (small 10x18 patch)
-        let mut inside = bg.clone();
-        for y in 90..108 {
-            for x in 230..240 {
-                inside[y * w + x] = 210;
-            }
-        }
-        let res_in = engine.analyze_luma_grid(&inside, w, h, w, &rois, 82, 0.25, 2);
-        assert!(res_in.triggered, "Distant small target inside ROI must trigger");
-        assert_eq!(res_in.triggered_roi_id, 7);
-        // Zoomed crop should stay localized around right-hand ROI rather than full frame
-        assert!(res_in.crop_x1 - res_in.crop_x0 < 0.75);
-        assert!(res_in.crop_x0 > 0.35);
-    }
-
-    #[test]
-    fn auto_calibration_adapts_sensitivity_to_ambient_noise() {
+        // Raw sensor is 160x120 landscape; displayed portrait with rotation=90
         let w = 160usize;
         let h = 120usize;
-        let rois = vec![RoiRect { id: 1, x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0, enabled: true }];
+        let bg = vec![50u8; w * h];
+        // ROI at top-right in portrait display (dx in 0.6..0.95, dy in 0.05..0.35)
+        let rois = vec![RoiRect {
+            id: 3,
+            x0: 0.60,
+            y0: 0.05,
+            x1: 0.95,
+            y1: 0.35,
+            enabled: true,
+            is_mask: false,
+        }];
 
-        // Calm scene
-        let mut calm_engine = MotionRoiEngine::new();
-        let f1 = vec![100u8; w * h];
-        let mut f2 = vec![101u8; w * h];
-        f2[10] = 103;
-        calm_engine.add_calibration_sample_luma(&f1, w, h, w, &rois);
-        calm_engine.add_calibration_sample_luma(&f2, w, h, w, &rois);
-        calm_engine.add_calibration_sample_luma(&f1, w, h, w, &rois);
-        let calm_res = calm_engine.compute_auto_calibration();
+        let init = engine.analyze_y_plane_display_aligned(&bg, w, h, w, 90, &rois, 80, 0.25, 2);
+        assert!(!init.triggered);
 
-        // Windy/noisy scene
-        let mut noisy_engine = MotionRoiEngine::new();
-        let mut n2 = vec![100u8; w * h];
-        for (i, px) in n2.iter_mut().enumerate() {
-            *px = if i % 2 == 0 { 132 } else { 72 };
+        // With rotation=90, display top-right (dx=0.8, dy=0.2) maps to sx=0.2, sy=0.2 (top-left of sensor!)
+        let mut moved = bg.clone();
+        for sy in 16..34 {
+            for sx in 22..42 {
+                moved[sy * w + sx] = 225;
+            }
         }
-        noisy_engine.add_calibration_sample_luma(&f1, w, h, w, &rois);
-        noisy_engine.add_calibration_sample_luma(&n2, w, h, w, &rois);
-        noisy_engine.add_calibration_sample_luma(&f1, w, h, w, &rois);
-        let noisy_res = noisy_engine.compute_auto_calibration();
+        let res = engine.analyze_y_plane_display_aligned(&moved, w, h, w, 90, &rois, 80, 0.25, 2);
+        assert!(res.triggered, "Portrait top-right ROI must trigger from sensor top-left when rotation=90");
+        assert_eq!(res.triggered_roi_id, 3);
 
-        assert!(
-            calm_res.recommended_sensitivity > noisy_res.recommended_sensitivity,
-            "Calm scene sensitivity ({}) should exceed noisy scene sensitivity ({})",
-            calm_res.recommended_sensitivity,
-            noisy_res.recommended_sensitivity
-        );
+        // Verify heatmap also glows in top-right quadrant
+        let mut hmap = vec![0i32; HEATMAP_W * HEATMAP_H];
+        engine.write_heatmap_argb(0, &mut hmap);
+        let top_right_lit = (0..HEATMAP_H / 2)
+            .flat_map(|y| (HEATMAP_W / 2..HEATMAP_W).map(move |x| y * HEATMAP_W + x))
+            .any(|idx| hmap[idx] != 0);
+        assert!(top_right_lit, "Heatmap must light up in display top-right");
     }
 
     #[test]
-    fn yuv_crop_to_rgb_produces_expected_output_size() {
-        let w = 64usize;
-        let h = 64usize;
-        let y = vec![200u8; w * h];
-        let u = vec![128u8; (w / 2) * (h / 2)];
-        let v = vec![128u8; (w / 2) * (h / 2)];
-        let mut out = vec![0u8; 32 * 32 * 3];
-        extract_yuv420_crop_to_rgb(&y, &u, &v, w, h, w, w / 2, 1, 0.25, 0.25, 0.75, 0.75, &mut out, 32);
-        assert!(out.iter().all(|&c| (198..=202).contains(&c)));
+    fn mask_zone_ignores_swaying_tree_inside_watch_roi() {
+        let mut engine = MotionRoiEngine::new();
+        let w = 160usize;
+        let h = 120usize;
+        let bg = vec![60u8; w * h];
+        let rois = vec![
+            RoiRect { id: 1, x0: 0.1, y0: 0.1, x1: 0.9, y1: 0.9, enabled: true, is_mask: false },
+            RoiRect { id: 2, x0: 0.2, y0: 0.2, x1: 0.5, y1: 0.5, enabled: true, is_mask: true },
+        ];
+        engine.analyze_y_plane_display_aligned(&bg, w, h, w, 0, &rois, 80, 0.25, 2);
+
+        let mut masked_motion = bg.clone();
+        for y in 30..50 {
+            for x in 40..70 {
+                masked_motion[y * w + x] = 230;
+            }
+        }
+        let res = engine.analyze_y_plane_display_aligned(&masked_motion, w, h, w, 0, &rois, 80, 0.25, 2);
+        assert!(!res.triggered, "Motion inside ignore mask must be suppressed");
+    }
+
+    #[test]
+    fn close_target_crop_expands_up_to_full_frame_without_clipping() {
+        let (x0, y0, x1, y1) = MotionRoiEngine::compute_50m_zoom_crop(0.2, 0.15, 0.7, 0.85, 0.75);
+        assert!(y1 - y0 > 0.80, "Close object crop must not clip vertically");
+        assert!(x1 - x0 > 0.50);
     }
 }

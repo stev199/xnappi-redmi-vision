@@ -55,10 +55,67 @@ class ObjectDetectorEngine(private val context: Context) {
         order(ByteOrder.nativeOrder())
     }
 
+    private val workerRgbBuffer: ByteBuffer = ByteBuffer.allocateDirect(INPUT_SIZE * INPUT_SIZE * 3).apply {
+        order(ByteOrder.nativeOrder())
+    }
+
     private val locations = Array(1) { Array(NUM_DETECTIONS) { FloatArray(4) } }
     private val classes = Array(1) { FloatArray(NUM_DETECTIONS) }
     private val scores = Array(1) { FloatArray(NUM_DETECTIONS) }
     private val numDetections = FloatArray(1)
+
+    @Synchronized
+    fun benchmarkAndSelectFastest(requested: AcceleratorMode): Pair<AcceleratorMode, String> {
+        if (labels.isEmpty()) {
+            labels = loadLabels()
+        }
+        if (requested != AcceleratorMode.AUTO) {
+            val chosen = init(requested)
+            return Pair(chosen, "Manual: ${chosen.label}")
+        }
+
+        val candidates = listOf(AcceleratorMode.CPU, AcceleratorMode.NNAPI, AcceleratorMode.GPU)
+        val timings = LinkedHashMap<AcceleratorMode, Float>()
+
+        for (cand in candidates) {
+            val actual = init(cand)
+            if (actual != cand && timings.containsKey(actual)) continue
+            val ms = runWarmupBenchmark()
+            if (ms > 0f) {
+                val existing = timings[actual]
+                if (existing == null || ms < existing) {
+                    timings[actual] = ms
+                }
+            }
+        }
+
+        val winner = timings.minByOrNull { it.value }?.key ?: AcceleratorMode.CPU
+        val chosen = init(winner)
+        val summary = timings.entries.joinToString(" · ") { "${it.key.label}: ${it.value.toInt()}ms" }
+        return Pair(chosen, summary)
+    }
+
+    private fun runWarmupBenchmark(): Float {
+        val interp = interpreter ?: return -1f
+        return try {
+            workerRgbBuffer.rewind()
+            val inputs = arrayOf<Any>(workerRgbBuffer)
+            val outputs = HashMap<Int, Any>(4).apply {
+                put(0, locations)
+                put(1, classes)
+                put(2, scores)
+                put(3, numDetections)
+            }
+            // Warmup pass
+            interp.runForMultipleInputsOutputs(inputs, outputs)
+            workerRgbBuffer.rewind()
+            val t0 = SystemClock.elapsedRealtimeNanos()
+            interp.runForMultipleInputsOutputs(inputs, outputs)
+            (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
+        } catch (_: Throwable) {
+            -1f
+        }
+    }
 
     @Synchronized
     fun init(requestedBackend: AcceleratorMode): AcceleratorMode {
@@ -79,7 +136,7 @@ class ObjectDetectorEngine(private val context: Context) {
         var chosen = AcceleratorMode.CPU
         try {
             when (requestedBackend) {
-                AcceleratorMode.GPU, AcceleratorMode.AUTO -> {
+                AcceleratorMode.GPU -> {
                     val gpu = GpuDelegate()
                     options.addDelegate(gpu)
                     activeDelegate = gpu
@@ -91,7 +148,7 @@ class ObjectDetectorEngine(private val context: Context) {
                     activeDelegate = nnapi
                     chosen = AcceleratorMode.NNAPI
                 }
-                AcceleratorMode.CPU -> {
+                AcceleratorMode.CPU, AcceleratorMode.AUTO -> {
                     chosen = AcceleratorMode.CPU
                 }
             }
@@ -109,8 +166,18 @@ class ObjectDetectorEngine(private val context: Context) {
         return currentBackend
     }
 
+    fun snapshotRgbBufferIntoWorker() {
+        synchronized(rgbInputBuffer) {
+            rgbInputBuffer.rewind()
+            workerRgbBuffer.rewind()
+            workerRgbBuffer.put(rgbInputBuffer)
+            rgbInputBuffer.rewind()
+            workerRgbBuffer.rewind()
+        }
+    }
+
     @Synchronized
-    fun detectFromRgbBuffer(
+    fun detectFromWorkerBuffer(
         cropX0: Float,
         cropY0: Float,
         cropX1: Float,
@@ -120,8 +187,8 @@ class ObjectDetectorEngine(private val context: Context) {
     ): Pair<List<DetectionBox>, Float> {
         val interp = interpreter ?: return Pair(emptyList(), 0f)
 
-        rgbInputBuffer.rewind()
-        val inputs = arrayOf<Any>(rgbInputBuffer)
+        workerRgbBuffer.rewind()
+        val inputs = arrayOf<Any>(workerRgbBuffer)
         val outputs = HashMap<Int, Any>(4).apply {
             put(0, locations)
             put(1, classes)
