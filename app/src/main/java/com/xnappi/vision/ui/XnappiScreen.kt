@@ -1604,13 +1604,13 @@ private fun RoiAndHeatSheet(viewModel: XnappiViewModel, state: XnappiUiState) {
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
-                onClick = { viewModel.addPresetRoi(isMask = false) },
+                onClick = { viewModel.addRoi(0.22f, 0.25f, 0.78f, 0.78f, isMask = false) },
                 modifier = Modifier.weight(1f)
             ) {
                 Text("+ Watch Zone", fontSize = 12.sp)
             }
             OutlinedButton(
-                onClick = { viewModel.addPresetRoi(isMask = true) },
+                onClick = { viewModel.addRoi(0.65f, 0.12f, 0.94f, 0.36f, isMask = true) },
                 modifier = Modifier.weight(1f)
             ) {
                 Text("+ Ignore Mask", fontSize = 12.sp, color = Color(0xFFFCA5A5))
@@ -2091,7 +2091,7 @@ private fun PushRecordingSheet(
         ) {
             Text("Alerts & Storage", fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Button(
-                onClick = { viewModel.sendTestPushNotification() },
+                onClick = { viewModel.sendTestPushAlert() },
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = AccentCyan)
             ) {
