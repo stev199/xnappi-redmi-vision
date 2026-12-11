@@ -157,6 +157,7 @@ data class SensitivityProfile(
     val nightBoostGain: Float = 1.0f,
     val autoNightBoost: Boolean = false,
     val motionGateEnabled: Boolean = true,
+    val ignoreStationaryCars: Boolean = true,
     val dwellSeconds: Int = 0,
     val cameraTargetFps: Int = 30,
     val processingTargetFps: Int = 15,

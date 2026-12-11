@@ -11,6 +11,7 @@ import com.xnappi.vision.model.RoiConfig
 import com.xnappi.vision.model.SensitivityProfile
 import com.xnappi.vision.model.TargetCategory
 import com.xnappi.vision.ui.CalibTargetObs
+import com.xnappi.vision.ui.StationaryVehicleFilter
 import com.xnappi.vision.ui.XnappiViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -185,5 +186,36 @@ class XnappiUnitTest {
         )
         assertTrue(bench.supported)
         assertEquals(35, bench.maxFps)
+    }
+
+    @Test
+    fun stationaryVehicleFilterSuppressesParkedCarsEvenWithNearbyMotionAndUnlocksOnDriveOff() {
+        val filter = StationaryVehicleFilter()
+        val parked = DetectionBox(TargetCategory.CAR, "car", 0.88f, 0.20f, 0.40f, 0.44f, 0.68f, 18, 1)
+
+        // Frame 1..4: parked car sits in exact spot with low/no motion -> must NOT trigger
+        assertFalse(filter.evaluateCar(parked, 0.02f, 1000L, ignoreStationaryCars = true))
+        assertFalse(filter.evaluateCar(parked, 0.04f, 1400L, ignoreStationaryCars = true))
+        assertFalse(filter.evaluateCar(parked, 0.03f, 2200L, ignoreStationaryCars = true))
+
+        // Pedestrian walks past bumper spiking energy temporarily to 0.28 while car box stays at anchor -> STILL suppressed!
+        assertFalse(filter.evaluateCar(parked, 0.28f, 3000L, ignoreStationaryCars = true))
+
+        // Parked car turns on and drives forward (center shifts +5% and energy is high) -> UNLOCKS immediately!
+        val driving = DetectionBox(TargetCategory.CAR, "car", 0.89f, 0.27f, 0.40f, 0.51f, 0.68f, 18, 1)
+        assertTrue(filter.evaluateCar(driving, 0.36f, 3400L, ignoreStationaryCars = true))
+    }
+
+    @Test
+    fun stationaryVehicleFilterTracksMovingCarThenSuppressesOnceParked() {
+        val filter = StationaryVehicleFilter()
+        // Moving car entering scene with strong core pixel motion
+        val c1 = DetectionBox(TargetCategory.CAR, "car", 0.84f, 0.10f, 0.45f, 0.26f, 0.65f, 25, 1)
+        val c2 = DetectionBox(TargetCategory.CAR, "car", 0.85f, 0.18f, 0.45f, 0.34f, 0.65f, 24, 1)
+        assertTrue(filter.evaluateCar(c1, 0.35f, 1000L, ignoreStationaryCars = true))
+        assertTrue(filter.evaluateCar(c2, 0.38f, 1300L, ignoreStationaryCars = true))
+
+        // Car stops at (0.18..0.34) and sits still for > 1.2s -> must lock as parked & disappear
+        assertFalse(filter.evaluateCar(c2, 0.02f, 2600L, ignoreStationaryCars = true))
     }
 }

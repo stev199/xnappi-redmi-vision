@@ -316,6 +316,7 @@ class ProfileStore(context: Context) {
                 nightBoostGain = o.optDouble("nightBoostGain", 1.0).toFloat(),
                 autoNightBoost = o.optBoolean("autoNightBoost", false),
                 motionGateEnabled = o.optBoolean("motionGateEnabled", true),
+                ignoreStationaryCars = o.optBoolean("ignoreStationaryCars", true),
                 dwellSeconds = o.optInt("dwellSeconds", 0).coerceIn(0, 15),
                 cameraTargetFps = o.optInt("cameraTargetFps", 30).coerceIn(15, 60),
                 processingTargetFps = o.optInt("processingTargetFps", 15).coerceIn(1, 30),
@@ -346,6 +347,7 @@ class ProfileStore(context: Context) {
             put("nightBoostGain", p.nightBoostGain.toDouble())
             put("autoNightBoost", p.autoNightBoost)
             put("motionGateEnabled", p.motionGateEnabled)
+            put("ignoreStationaryCars", p.ignoreStationaryCars)
             put("dwellSeconds", p.dwellSeconds)
             put("cameraTargetFps", p.cameraTargetFps)
             put("processingTargetFps", p.processingTargetFps)

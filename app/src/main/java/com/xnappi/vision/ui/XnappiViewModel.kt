@@ -55,8 +55,10 @@ import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 data class CalibTargetObs(
@@ -129,6 +131,151 @@ data class XnappiUiState(
 
     val selectedRoi: RoiConfig?
         get() = rois.firstOrNull { it.id == selectedRoiId }
+}
+
+
+/**
+ * Tracks all vehicle (CAR) sightings across frames to prevent parked/stationary cars from
+ * triggering false detections—even when shadows, leaves, or pedestrians pass nearby.
+ * Unlocks immediately if a locked parked car actually begins driving away.
+ */
+class StationaryVehicleFilter {
+    private data class Sighting(
+        var x0: Float,
+        var y0: Float,
+        var x1: Float,
+        var y1: Float,
+        var cx: Float,
+        var cy: Float,
+        var w: Float,
+        var h: Float,
+        var anchorCx: Float,
+        var anchorCy: Float,
+        var anchorW: Float,
+        var anchorH: Float,
+        var anchorTimeMs: Long,
+        val firstSeenMs: Long,
+        var lastSeenMs: Long,
+        var staticHits: Int,
+        var movingStreak: Int,
+        var parkedLocked: Boolean
+    )
+
+    private val sightings = mutableListOf<Sighting>()
+
+    @Synchronized
+    fun clear() {
+        sightings.clear()
+    }
+
+    @Synchronized
+    fun evaluateCar(
+        box: DetectionBox,
+        boxEnergy: Float,
+        nowMs: Long,
+        ignoreStationaryCars: Boolean
+    ): Boolean {
+        if (!ignoreStationaryCars) return true
+        sightings.removeAll { nowMs - it.lastSeenMs > 16_000L }
+
+        val cx = (box.x0 + box.x1) * 0.5f
+        val cy = (box.y0 + box.y1) * 0.5f
+        val bw = (box.x1 - box.x0).coerceAtLeast(0.02f)
+        val bh = (box.y1 - box.y0).coerceAtLeast(0.02f)
+
+        val matched = sightings
+            .mapNotNull { s ->
+                val iou = computeIou(box.x0, box.y0, box.x1, box.y1, s.x0, s.y0, s.x1, s.y1)
+                val dist = hypot(cx - s.cx, cy - s.cy)
+                if (iou >= 0.50f || dist < 0.055f) Pair(s, iou) else null
+            }
+            .maxByOrNull { it.second }
+            ?.first
+
+        if (matched == null) {
+            // Brand new car candidate: pass immediately ONLY if strong core interior pixel motion is present.
+            val strongMotion = boxEnergy >= 0.24f
+            sightings.add(
+                Sighting(
+                    x0 = box.x0, y0 = box.y0, x1 = box.x1, y1 = box.y1,
+                    cx = cx, cy = cy, w = bw, h = bh,
+                    anchorCx = cx, anchorCy = cy, anchorW = bw, anchorH = bh,
+                    anchorTimeMs = nowMs, firstSeenMs = nowMs, lastSeenMs = nowMs,
+                    staticHits = if (boxEnergy < 0.12f) 1 else 0,
+                    movingStreak = if (strongMotion) 1 else 0,
+                    parkedLocked = false
+                )
+            )
+            return strongMotion
+        }
+
+        val anchorIou = computeIou(
+            box.x0, box.y0, box.x1, box.y1,
+            matched.anchorCx - matched.anchorW * 0.5f,
+            matched.anchorCy - matched.anchorH * 0.5f,
+            matched.anchorCx + matched.anchorW * 0.5f,
+            matched.anchorCy + matched.anchorH * 0.5f
+        )
+        val dispFromAnchor = hypot(cx - matched.anchorCx, cy - matched.anchorCy)
+        val sizeDelta = max(
+            abs(bw - matched.anchorW) / max(0.02f, matched.anchorW),
+            abs(bh - matched.anchorH) / max(0.02f, matched.anchorH)
+        )
+
+        matched.x0 = box.x0; matched.y0 = box.y0; matched.x1 = box.x1; matched.y1 = box.y1
+        matched.cx = cx; matched.cy = cy; matched.w = bw; matched.h = bh
+        matched.lastSeenMs = nowMs
+
+        val movedSignificantly = dispFromAnchor >= 0.030f || sizeDelta >= 0.14f || (anchorIou < 0.65f && boxEnergy >= 0.11f)
+        if (movedSignificantly && boxEnergy >= 0.095f) {
+            // Car genuinely relocated (or a parked car just started driving away!)
+            matched.anchorCx = cx
+            matched.anchorCy = cy
+            matched.anchorW = bw
+            matched.anchorH = bh
+            matched.anchorTimeMs = nowMs
+            matched.parkedLocked = false
+            matched.staticHits = 0
+            matched.movingStreak += 1
+            return true
+        }
+
+        // Did the car remain in basically the exact same spot?
+        if (dispFromAnchor < 0.024f && sizeDelta < 0.12f) {
+            matched.staticHits += 1
+            val dweltWithoutRelocation = (nowMs - matched.anchorTimeMs) >= 1100L
+            if (dweltWithoutRelocation || matched.staticHits >= 3) {
+                matched.parkedLocked = true
+                matched.movingStreak = 0
+            }
+        }
+
+        if (matched.parkedLocked) {
+            // Suppress parked car even if adjacent shadows/pedestrians spike boxEnergy temporarily.
+            return false
+        }
+
+        // Before lock settles (~first 0.8s): still allow a clearly moving car that displaced slightly
+        // or exhibits strong body motion across frames.
+        return (boxEnergy >= 0.22f && matched.movingStreak >= 1) ||
+            (dispFromAnchor >= 0.015f && boxEnergy >= 0.12f)
+    }
+
+    private fun computeIou(
+        ax0: Float, ay0: Float, ax1: Float, ay1: Float,
+        bx0: Float, by0: Float, bx1: Float, by1: Float
+    ): Float {
+        val ix0 = max(ax0, bx0)
+        val iy0 = max(ay0, by0)
+        val ix1 = min(ax1, bx1)
+        val iy1 = min(ay1, by1)
+        val iw = max(0f, ix1 - ix0)
+        val ih = max(0f, iy1 - iy0)
+        val inter = iw * ih
+        if (inter <= 0f) return 0f
+        val union = max(1e-6f, (ax1 - ax0) * (ay1 - ay0) + (bx1 - bx0) * (by1 - by0) - inter)
+        return inter / union
+    }
 }
 
 private data class ActiveTrack(
@@ -373,6 +520,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     private var totalFramesProcessed = 0L
     private var skippedAiFrames = 0L
     private var alternateFullFrameScan = false
+    private val stationaryCarFilter = StationaryVehicleFilter()
     private var lastStage1Ms = 0f
     private var lastStage2Ms = 0f
 
@@ -739,6 +887,8 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleFrontCamera() {
+        stationaryCarFilter.clear()
+        activeTracks.clear()
         val willBeFront = !_uiState.value.cameraProfile.useFrontCamera
         val nextCam = _uiState.value.cameraProfile.copy(useFrontCamera = willBeFront)
         store.saveCameraProfile(nextCam)
@@ -923,6 +1073,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun seekVideoTo(posMs: Long) {
+        stationaryCarFilter.clear()
         videoControls.pendingSeekMs.set(posMs.coerceAtLeast(0L))
         _uiState.update { it.copy(videoPlayback = it.videoPlayback.copy(positionMs = posMs)) }
     }
@@ -932,6 +1083,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             NativeCore.nativeResetBackground(nativeHandle)
         }
         activeTracks.clear()
+        stationaryCarFilter.clear()
         roiLastScanNs.clear()
         lastFeedFrameTsNs = 0L
         lastProcFrameTsNs = 0L
@@ -1097,19 +1249,30 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         profile: SensitivityProfile,
         nowMs: Long
     ): List<DetectionBox> {
-        if (!profile.motionGateEnabled || nativeHandle == 0L) return boxes
+        if (nativeHandle == 0L) return boxes
         return boxes.filter { b ->
             val boxEnergy = NativeCore.nativeGetBoxMotionEnergy(nativeHandle, b.x0, b.y0, b.x1, b.y1)
-            if (boxEnergy >= 0.045f) {
+            if (b.category == TargetCategory.CAR && profile.ignoreStationaryCars) {
+                if (!stationaryCarFilter.evaluateCar(b, boxEnergy, nowMs, true)) {
+                    return@filter false
+                }
+            }
+            if (!profile.motionGateEnabled) {
+                return@filter true
+            }
+            if (boxEnergy >= 0.065f) {
                 true
+            } else if (b.category == TargetCategory.CAR && profile.ignoreStationaryCars) {
+                // Never carry a stationary car forward with stale track grace when core motion stops
+                false
             } else {
                 val cx = (b.x0 + b.x1) * 0.5f
                 val cy = (b.y0 + b.y1) * 0.5f
                 synchronized(activeTracks) {
                     activeTracks.any { tr ->
                         tr.category == b.category &&
-                            hypot(tr.cx - cx, tr.cy - cy) < 0.16f &&
-                            (nowMs - tr.lastMotionMs <= 1200L)
+                            hypot(tr.cx - cx, tr.cy - cy) < 0.14f &&
+                            (nowMs - tr.lastMotionMs <= 800L)
                     }
                 }
             }
@@ -1642,11 +1805,16 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             discoveryProbeMode = true
         )
         calibInferMsSamples.add(inferMs)
+        val nowProbeMs = System.currentTimeMillis()
         val verifiedMoving = probeBoxes.filter { b ->
             val energy = if (nativeHandle != 0L) {
                 NativeCore.nativeGetBoxMotionEnergy(nativeHandle, b.x0, b.y0, b.x1, b.y1)
             } else 0f
-            energy >= 0.05f
+            if (b.category == TargetCategory.CAR && profile.ignoreStationaryCars) {
+                energy >= 0.08f && stationaryCarFilter.evaluateCar(b, energy, nowProbeMs, true)
+            } else {
+                energy >= 0.06f
+            }
         }
         for (b in verifiedMoving) {
             val energy = NativeCore.nativeGetBoxMotionEnergy(nativeHandle, b.x0, b.y0, b.x1, b.y1)
@@ -1834,7 +2002,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                     matched.cx = cx
                     matched.cy = cy
                     matched.lastSeenMs = now
-                    if (boxMotion >= 0.045f) {
+                    if (boxMotion >= 0.070f) {
                         matched.lastMotionMs = now
                     }
                     matched.history.add(cx to cy)
@@ -1850,7 +2018,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                             cy = cy,
                             firstSeenMs = now,
                             lastSeenMs = now,
-                            lastMotionMs = now,
+                            lastMotionMs = if (boxMotion >= 0.070f) now else 0L,
                             history = mutableListOf(cx to cy)
                         )
                     )

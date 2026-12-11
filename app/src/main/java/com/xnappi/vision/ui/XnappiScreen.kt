@@ -1937,6 +1937,20 @@ private fun HardwareSheet(viewModel: XnappiViewModel, state: XnappiUiState) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Ignore Stationary / Parked Cars", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Locks parked vehicles and ignores nearby passersby glints", fontSize = 11.sp, color = TextMuted)
+                }
+                Switch(
+                    checked = profile.ignoreStationaryCars,
+                    onCheckedChange = { v -> viewModel.updateActiveProfile { it.copy(ignoreStationaryCars = v) } }
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text("Confidence Cutoff (${(profile.confidenceThreshold * 100).toInt()}%)", fontSize = 13.sp, color = AccentCyan, fontWeight = FontWeight.SemiBold)
                 TextButton(onClick = { viewModel.syncGlobalToAllWatchRois() }) {
                     Text("Sync Zones", fontSize = 11.sp, color = AccentEmerald)

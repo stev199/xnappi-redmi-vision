@@ -472,19 +472,41 @@ impl MotionRoiEngine {
         let hy0 = ((by0 * HEATMAP_H as f32).floor() as usize).min(HEATMAP_H - 1);
         let hx1 = ((bx1 * HEATMAP_W as f32).ceil() as usize).clamp(hx0 + 1, HEATMAP_W);
         let hy1 = ((by1 * HEATMAP_H as f32).ceil() as usize).clamp(hy0 + 1, HEATMAP_H);
+        // Inset by 1 heatmap cell on large boxes (>= 3 cells) so adjacent shadows or passersby
+        // grazing the outer bumper margin do not trigger a stationary parked car.
+        let cx0 = if hx1 - hx0 >= 4 { hx0 + 1 } else { hx0 };
+        let cx1 = if hx1 - hx0 >= 4 { hx1 - 1 } else { hx1 };
+        let cy0 = if hy1 - hy0 >= 4 { hy0 + 1 } else { hy0 };
+        let cy1 = if hy1 - hy0 >= 4 { hy1 - 1 } else { hy1 };
         let mut peak = 0.0f32;
         let mut sum = 0.0f32;
+        let mut active_cells = 0usize;
         let mut count = 0usize;
-        for hy in hy0..hy1 {
-            for hx in hx0..hx1 {
+        for hy in cy0..cy1 {
+            for hx in cx0..cx1 {
                 let v = self.heatmap[hy * HEATMAP_W + hx];
                 if v > peak { peak = v; }
+                if v >= 0.12 { active_cells += 1; }
                 sum += v;
                 count += 1;
             }
         }
-        let mean = if count > 0 { sum / count as f32 } else { 0.0 };
-        (peak * 0.70 + mean * 0.30).clamp(0.0, 1.0)
+        if count == 0 {
+            return 0.0;
+        }
+        let mean = sum / count as f32;
+        let active_frac = active_cells as f32 / count as f32;
+        if count < 6 {
+            (mean * 0.45 + active_frac * 0.30 + peak * 0.25).clamp(0.0, 1.0)
+        } else {
+            let base = (mean * 0.50 + active_frac * 0.35 + peak * 0.15).clamp(0.0, 1.0);
+            if active_frac < 0.16 {
+                let scale = (active_frac / 0.16).clamp(0.0, 1.0);
+                (base * scale * scale).clamp(0.0, 1.0)
+            } else {
+                base
+            }
+        }
     }
 
     pub fn write_heatmap_argb(&self, palette: i32, out_argb: &mut [i32]) {
@@ -1430,5 +1452,25 @@ mod tests {
         let (x0, y0, x1, y1) = MotionRoiEngine::compute_50m_zoom_crop(0.2, 0.15, 0.7, 0.85, 0.75);
         assert!(y1 - y0 > 0.80, "Close object crop must not clip vertically");
         assert!(x1 - x0 > 0.50);
+    }
+
+    #[test]
+    fn parked_car_with_corner_flicker_is_suppressed_by_core_gate() {
+        let mut engine = MotionRoiEngine::new();
+        let w = 160usize;
+        let h = 120usize;
+        let bg = vec![60u8; w * h];
+        let rois = vec![mk_roi(1, 0.05, 0.05, 0.95, 0.95, false, 80, true)];
+        engine.analyze_y_plane_display_aligned(&bg, w, h, w, 0, &rois, 80, 0.20, 2);
+        // Simulate a tiny edge flicker (4x4 px) at the bumper corner of a large parked car (0.15..0.65, 0.30..0.80)
+        let mut flicker = bg.clone();
+        for y in 36..41 {
+            for x in 24..29 {
+                flicker[y * w + x] = 220;
+            }
+        }
+        engine.analyze_y_plane_display_aligned(&flicker, w, h, w, 0, &rois, 80, 0.20, 2);
+        let parked_energy = engine.compute_box_motion_energy(0.15, 0.30, 0.65, 0.80);
+        assert!(parked_energy < 0.04, "Edge corner flicker must NOT energize a parked car, got {}", parked_energy);
     }
 }
