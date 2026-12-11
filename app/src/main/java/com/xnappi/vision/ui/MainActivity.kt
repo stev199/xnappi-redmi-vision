@@ -17,8 +17,8 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(
                 colorScheme = darkColorScheme(
                     primary = Color(0xFF38BDF8),
-                    background = Color(0xFF04060A),
-                    surface = Color(0xFF0E1522)
+                    background = Color(0xFF07090E),
+                    surface = Color(0xFF0B0F17)
                 )
             ) {
                 XnappiScreen(viewModel = viewModel)
