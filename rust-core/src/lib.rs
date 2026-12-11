@@ -2,6 +2,7 @@ use jni::objects::{JByteBuffer, JClass, JFloatArray, JIntArray, JString};
 use jni::sys::{jfloat, jint, jlong};
 use jni::JNIEnv;
 use std::slice;
+use std::sync::Mutex;
 use std::time::Instant;
 
 pub const HEATMAP_W: usize = 48;
@@ -760,13 +761,18 @@ fn pack_analysis_result<'local>(
     Ok(out)
 }
 
-unsafe fn direct_buffer_slice<'a>(env: &JNIEnv, buf: &'a JByteBuffer<'a>) -> Option<&'a [u8]> {
+unsafe fn direct_buffer_slice_offset<'a>(
+    env: &JNIEnv,
+    buf: &'a JByteBuffer<'a>,
+    offset: jint,
+) -> Option<&'a [u8]> {
     let ptr = env.get_direct_buffer_address(buf).ok()?;
     let cap = env.get_direct_buffer_capacity(buf).ok()?;
-    if ptr.is_null() || cap == 0 {
+    let off = (offset.max(0) as usize).min(cap);
+    if ptr.is_null() || cap <= off {
         None
     } else {
-        Some(slice::from_raw_parts(ptr, cap))
+        Some(slice::from_raw_parts(ptr.add(off), cap - off))
     }
 }
 
@@ -785,7 +791,7 @@ pub extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativeCreate
     _env: JNIEnv,
     _class: JClass,
 ) -> jlong {
-    Box::into_raw(Box::new(MotionRoiEngine::new())) as jlong
+    Box::into_raw(Box::new(Mutex::new(MotionRoiEngine::new()))) as jlong
 }
 
 #[no_mangle]
@@ -795,7 +801,7 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     handle: jlong,
 ) {
     if handle != 0 {
-        drop(Box::from_raw(handle as *mut MotionRoiEngine));
+        drop(Box::from_raw(handle as *mut Mutex<MotionRoiEngine>));
     }
 }
 
@@ -806,8 +812,10 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     handle: jlong,
 ) {
     if handle != 0 {
-        let engine = &mut *(handle as *mut MotionRoiEngine);
-        engine.reset_background();
+        let lock = &*(handle as *const Mutex<MotionRoiEngine>);
+        if let Ok(mut engine) = lock.lock() {
+            engine.reset_background();
+        }
     }
 }
 
@@ -817,6 +825,7 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     _class: JClass<'local>,
     handle: jlong,
     y_buffer: JByteBuffer<'local>,
+    y_offset: jint,
     width: jint,
     height: jint,
     row_stride: jint,
@@ -829,7 +838,6 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     if handle == 0 {
         return env.new_float_array(10).expect("alloc float array");
     }
-    let engine = &mut *(handle as *mut MotionRoiEngine);
     let len = env.get_array_length(&roi_flat).unwrap_or(0) as usize;
     let mut roi_vec = vec![0.0f32; len];
     if len > 0 {
@@ -837,7 +845,11 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     }
     let rois = MotionRoiEngine::parse_rois(&roi_vec);
 
-    let Some(y_slice) = direct_buffer_slice(&env, &y_buffer) else {
+    let Some(y_slice) = direct_buffer_slice_offset(&env, &y_buffer, y_offset) else {
+        return env.new_float_array(10).expect("alloc float array");
+    };
+    let lock = &*(handle as *const Mutex<MotionRoiEngine>);
+    let Ok(mut engine) = lock.lock() else {
         return env.new_float_array(10).expect("alloc float array");
     };
     let res = engine.analyze_y_plane_display_aligned(
@@ -873,7 +885,6 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     if handle == 0 {
         return env.new_float_array(10).expect("alloc float array");
     }
-    let engine = &mut *(handle as *mut MotionRoiEngine);
     let px_len = env.get_array_length(&argb_array).unwrap_or(0) as usize;
     let mut argb_vec = vec![0i32; px_len];
     if px_len > 0 {
@@ -890,6 +901,10 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
 
     let w = width.max(0) as usize;
     let h = height.max(0) as usize;
+    let lock = &*(handle as *const Mutex<MotionRoiEngine>);
+    let Ok(mut engine) = lock.lock() else {
+        return env.new_float_array(10).expect("alloc float array");
+    };
     let res = engine.analyze_y_plane_display_aligned(
         &y_bytes,
         w,
@@ -918,13 +933,17 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     if handle == 0 {
         return;
     }
-    let engine = &*(handle as *mut MotionRoiEngine);
     let len = env.get_array_length(&out_argb).unwrap_or(0) as usize;
     if len == 0 {
         return;
     }
     let mut buf = vec![0i32; len];
-    engine.write_heatmap_argb(palette, &mut buf);
+    let lock = &*(handle as *const Mutex<MotionRoiEngine>);
+    if let Ok(engine) = lock.lock() {
+        engine.write_heatmap_argb(palette, &mut buf);
+    } else {
+        return;
+    }
     let _ = env.set_int_array_region(&out_argb, 0, &buf);
 }
 
@@ -933,8 +952,11 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     env: JNIEnv<'local>,
     _class: JClass<'local>,
     y_buffer: JByteBuffer<'local>,
+    y_offset: jint,
     u_buffer: JByteBuffer<'local>,
+    u_offset: jint,
     v_buffer: JByteBuffer<'local>,
+    v_offset: jint,
     width: jint,
     height: jint,
     y_stride: jint,
@@ -950,9 +972,9 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     target_size: jint,
 ) {
     let (Some(y_s), Some(u_s), Some(v_s), Some(out_s)) = (
-        direct_buffer_slice(&env, &y_buffer),
-        direct_buffer_slice(&env, &u_buffer),
-        direct_buffer_slice(&env, &v_buffer),
+        direct_buffer_slice_offset(&env, &y_buffer, y_offset),
+        direct_buffer_slice_offset(&env, &u_buffer, u_offset),
+        direct_buffer_slice_offset(&env, &v_buffer, v_offset),
         direct_buffer_slice_mut(&env, &out_rgb_buffer),
     ) else {
         return;
@@ -982,8 +1004,11 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     env: JNIEnv<'local>,
     _class: JClass<'local>,
     y_buffer: JByteBuffer<'local>,
+    y_offset: jint,
     u_buffer: JByteBuffer<'local>,
+    u_offset: jint,
     v_buffer: JByteBuffer<'local>,
+    v_offset: jint,
     width: jint,
     height: jint,
     y_stride: jint,
@@ -995,9 +1020,9 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     out_argb: JIntArray<'local>,
 ) {
     let (Some(y_s), Some(u_s), Some(v_s)) = (
-        direct_buffer_slice(&env, &y_buffer),
-        direct_buffer_slice(&env, &u_buffer),
-        direct_buffer_slice(&env, &v_buffer),
+        direct_buffer_slice_offset(&env, &y_buffer, y_offset),
+        direct_buffer_slice_offset(&env, &u_buffer, u_offset),
+        direct_buffer_slice_offset(&env, &v_buffer, v_offset),
     ) else {
         return;
     };
@@ -1065,8 +1090,10 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     handle: jlong,
 ) {
     if handle != 0 {
-        let engine = &mut *(handle as *mut MotionRoiEngine);
-        engine.clear_calibration();
+        let lock = &*(handle as *const Mutex<MotionRoiEngine>);
+        if let Ok(mut engine) = lock.lock() {
+            engine.clear_calibration();
+        }
     }
 }
 
@@ -1076,6 +1103,7 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     _class: JClass<'local>,
     handle: jlong,
     y_buffer: JByteBuffer<'local>,
+    y_offset: jint,
     width: jint,
     height: jint,
     row_stride: jint,
@@ -1085,14 +1113,17 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     if handle == 0 {
         return 0.0;
     }
-    let engine = &mut *(handle as *mut MotionRoiEngine);
     let len = env.get_array_length(&roi_flat).unwrap_or(0) as usize;
     let mut roi_vec = vec![0.0f32; len];
     if len > 0 {
         let _ = env.get_float_array_region(&roi_flat, 0, &mut roi_vec);
     }
     let rois = MotionRoiEngine::parse_rois(&roi_vec);
-    let Some(y_slice) = direct_buffer_slice(&env, &y_buffer) else {
+    let Some(y_slice) = direct_buffer_slice_offset(&env, &y_buffer, y_offset) else {
+        return 0.0;
+    };
+    let lock = &*(handle as *const Mutex<MotionRoiEngine>);
+    let Ok(mut engine) = lock.lock() else {
         return 0.0;
     };
     engine.add_calibration_sample_luma(
@@ -1118,7 +1149,6 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     if handle == 0 {
         return 0.0;
     }
-    let engine = &mut *(handle as *mut MotionRoiEngine);
     let px_len = env.get_array_length(&argb_array).unwrap_or(0) as usize;
     let mut argb_vec = vec![0i32; px_len];
     if px_len > 0 {
@@ -1133,6 +1163,10 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     let rois = MotionRoiEngine::parse_rois(&roi_vec);
     let w = width.max(0) as usize;
     let h = height.max(0) as usize;
+    let lock = &*(handle as *const Mutex<MotionRoiEngine>);
+    let Ok(mut engine) = lock.lock() else {
+        return 0.0;
+    };
     engine.add_calibration_sample_luma(&y_bytes, w, h, w, 0, &rois)
 }
 
@@ -1146,7 +1180,10 @@ pub unsafe extern "system" fn Java_com_xnappi_vision_nativecore_NativeCore_nativ
     if handle == 0 {
         return out;
     }
-    let engine = &*(handle as *mut MotionRoiEngine);
+    let lock = &*(handle as *const Mutex<MotionRoiEngine>);
+    let Ok(engine) = lock.lock() else {
+        return out;
+    };
     let res = engine.compute_auto_calibration();
     let arr = [
         res.recommended_sensitivity as f32,

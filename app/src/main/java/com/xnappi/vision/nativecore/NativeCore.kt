@@ -22,6 +22,7 @@ object NativeCore {
     external fun nativeAnalyzeYPlane(
         handle: Long,
         yBuffer: ByteBuffer,
+        yOffset: Int,
         width: Int,
         height: Int,
         rowStride: Int,
@@ -51,8 +52,11 @@ object NativeCore {
 
     external fun nativeExtractYuvCropToRgb(
         yBuffer: ByteBuffer,
+        yOffset: Int,
         uBuffer: ByteBuffer,
+        uOffset: Int,
         vBuffer: ByteBuffer,
+        vOffset: Int,
         width: Int,
         height: Int,
         yStride: Int,
@@ -70,8 +74,11 @@ object NativeCore {
 
     external fun nativeYuvToArgbRotated(
         yBuffer: ByteBuffer,
+        yOffset: Int,
         uBuffer: ByteBuffer,
+        uOffset: Int,
         vBuffer: ByteBuffer,
+        vOffset: Int,
         width: Int,
         height: Int,
         yStride: Int,
@@ -101,6 +108,7 @@ object NativeCore {
     external fun nativeAddCalibrationSampleY(
         handle: Long,
         yBuffer: ByteBuffer,
+        yOffset: Int,
         width: Int,
         height: Int,
         rowStride: Int,

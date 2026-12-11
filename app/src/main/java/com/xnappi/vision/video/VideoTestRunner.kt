@@ -4,28 +4,26 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.ImageFormat
 import android.graphics.Paint
 import android.media.Image
-import android.media.ImageReader
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
-import android.os.Handler
-import android.os.HandlerThread
 import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
-import kotlinx.coroutines.isActive
 import kotlin.math.sin
 
 sealed class VideoDecodedFrame {
@@ -60,9 +58,10 @@ class VideoControlHandle {
 class VideoTestRunner(private val context: Context) {
 
     /**
-     * High-FPS sequential video decoder using MediaExtractor + hardware/platform MediaCodec
-     * rendering directly into a YUV_420_888 ImageReader surface (zero keyframe re-seeking!).
-     * Falls back seamlessly to reusable-buffer 50m simulation if [videoUri] is null.
+     * Crash-safe high-FPS sequential video decoder:
+     * 1) ByteBuffer-mode MediaCodec (getOutputImage YUV_420_888) — avoids gralloc/UBWC ImageReader aborts on Qualcomm.
+     * 2) MediaMetadataRetriever fallback (with HARDWARE->ARGB_8888 software copy guard).
+     * 3) Built-in triple-buffered 50m simulation scenario.
      */
     suspend fun streamFrames(
         videoUri: Uri?,
@@ -77,6 +76,8 @@ class VideoTestRunner(private val context: Context) {
         val codecOk = try {
             runMediaCodecSequential(videoUri, controls, onFrame)
             true
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             false
         }
@@ -93,9 +94,6 @@ class VideoTestRunner(private val context: Context) {
     ) {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
-        var imageReader: ImageReader? = null
-        val readerThread = HandlerThread("XnappiVideoDecoder").apply { start() }
-        val readerHandler = Handler(readerThread.looper)
 
         try {
             extractor.setDataSource(context, videoUri, null)
@@ -114,26 +112,30 @@ class VideoTestRunner(private val context: Context) {
             extractor.selectTrack(trackIndex)
 
             val mime = vf.getString(MediaFormat.KEY_MIME) ?: "video/avc"
-            val width = vf.getInteger(MediaFormat.KEY_WIDTH).coerceAtLeast(64)
-            val height = vf.getInteger(MediaFormat.KEY_HEIGHT).coerceAtLeast(64)
             val rotation = if (vf.containsKey(MediaFormat.KEY_ROTATION)) vf.getInteger(MediaFormat.KEY_ROTATION) else 0
             val durationUs = if (vf.containsKey(MediaFormat.KEY_DURATION)) vf.getLong(MediaFormat.KEY_DURATION) else 10_000_000L
             val durationMs = (durationUs / 1000L).coerceAtLeast(1000L)
 
-            imageReader = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 3)
+            // Request CPU-accessible flexible YUV420 without a Surface (prevents Qualcomm UBWC ImageReader crashes)
+            vf.setInteger(
+                MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+            )
+
             codec = MediaCodec.createDecoderByType(mime)
             val decoderName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 if (codec.codecInfo.isHardwareAccelerated) "HW MediaCodec" else "SW MediaCodec"
             } else {
                 "MediaCodec"
             }
-            codec.configure(vf, imageReader.surface, null, 0)
+            codec.configure(vf, null, null, 0)
             codec.start()
 
             val bufferInfo = MediaCodec.BufferInfo()
             var sawInputEos = false
             var basePtsUs = -1L
             var baseWallMs = 0L
+            var nullImageStreak = 0
 
             while (coroutineContext.isActive) {
                 val seekTargetMs = controls.pendingSeekMs.getAndSet(-1L)
@@ -157,15 +159,22 @@ class VideoTestRunner(private val context: Context) {
                     if (inIdx >= 0) {
                         val inBuf = codec.getInputBuffer(inIdx)
                         if (inBuf != null) {
-                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            inBuf.clear()
+                            val sampleSize = try {
+                                extractor.readSampleData(inBuf, 0)
+                            } catch (_: Throwable) {
+                                -1
+                            }
                             if (sampleSize < 0) {
                                 codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 sawInputEos = true
                             } else {
-                                val pts = extractor.sampleTime
+                                val pts = extractor.sampleTime.coerceAtLeast(0L)
                                 codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
                                 extractor.advance()
                             }
+                        } else {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0L, 0)
                         }
                     }
                 }
@@ -190,29 +199,35 @@ class VideoTestRunner(private val context: Context) {
                                 }
                             }
 
-                            // Drain any old unread image then render new frame to ImageReader surface
-                            imageReader.acquireLatestImage()?.close()
-                            codec.releaseOutputBuffer(outIdx, true)
-
-                            var acquired: Image? = null
-                            for (attempt in 0..5) {
-                                acquired = imageReader.acquireLatestImage()
-                                if (acquired != null) break
-                                delay(2)
+                            val outImage = try {
+                                codec.getOutputImage(outIdx)
+                            } catch (_: Throwable) {
+                                null
                             }
-                            if (acquired != null) {
+
+                            if (outImage != null) {
+                                nullImageStreak = 0
                                 try {
-                                    onFrame(
-                                        VideoDecodedFrame.YuvFrame(
-                                            image = acquired,
-                                            rotationDeg = rotation,
-                                            positionMs = (ptsUs / 1000L).coerceIn(0L, durationMs),
-                                            durationMs = durationMs,
-                                            decoderBackend = decoderName
+                                    if (outImage.planes.size >= 3 && outImage.width >= 16 && outImage.height >= 16) {
+                                        onFrame(
+                                            VideoDecodedFrame.YuvFrame(
+                                                image = outImage,
+                                                rotationDeg = rotation,
+                                                positionMs = (ptsUs / 1000L).coerceIn(0L, durationMs),
+                                                durationMs = durationMs,
+                                                decoderBackend = decoderName
+                                            )
                                         )
-                                    )
+                                    }
                                 } finally {
-                                    acquired.close()
+                                    try { outImage.close() } catch (_: Throwable) {}
+                                    try { codec.releaseOutputBuffer(outIdx, false) } catch (_: Throwable) {}
+                                }
+                            } else {
+                                try { codec.releaseOutputBuffer(outIdx, false) } catch (_: Throwable) {}
+                                nullImageStreak++
+                                if (nullImageStreak >= 6) {
+                                    error("Codec does not expose YUV output Image")
                                 }
                             }
                         } else {
@@ -230,6 +245,9 @@ class VideoTestRunner(private val context: Context) {
                             }
                         }
                     }
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        // Continue decoding seamlessly with new MediaCodec output format
+                    }
                     outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                         delay(2)
                     }
@@ -239,9 +257,6 @@ class VideoTestRunner(private val context: Context) {
             try { codec?.stop() } catch (_: Throwable) {}
             try { codec?.release() } catch (_: Throwable) {}
             try { extractor.release() } catch (_: Throwable) {}
-            try { imageReader?.close() } catch (_: Throwable) {}
-            readerHandler.removeCallbacksAndMessages(null)
-            readerThread.quitSafely()
         }
     }
 
@@ -251,15 +266,14 @@ class VideoTestRunner(private val context: Context) {
         onFrame: (VideoDecodedFrame) -> Unit
     ) {
         val retriever = MediaMetadataRetriever()
-        try {
+        val ok = try {
             retriever.setDataSource(context, videoUri)
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull()?.coerceAtLeast(1000L) ?: 10_000L
             var posMs = 0L
             var reusedPixels: IntArray? = null
-            var dispA: Bitmap? = null
-            var dispB: Bitmap? = null
-            var useA = true
+            var dispRing: Array<Bitmap>? = null
+            var ringIdx = 0
 
             while (coroutineContext.isActive) {
                 val seek = controls.pendingSeekMs.getAndSet(-1L)
@@ -276,33 +290,42 @@ class VideoTestRunner(private val context: Context) {
                 val stepMs = ((1000f / targetFps) * controls.speedMultiplier.get().coerceIn(0.25f, 3.0f)).toLong().coerceAtLeast(25L)
                 val rawFrame = retriever.getFrameAtTime(posMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 if (rawFrame != null) {
-                    val scaled = scaleToMaxWidth(rawFrame, 640)
-                    if (scaled !== rawFrame) rawFrame.recycle()
-                    val w = scaled.width
-                    val h = scaled.height
-                    if (reusedPixels == null || reusedPixels.size != w * h) {
-                        reusedPixels = IntArray(w * h)
-                        dispA = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                        dispB = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    val softFrame = if (rawFrame.config != Bitmap.Config.ARGB_8888) {
+                        val copied = rawFrame.copy(Bitmap.Config.ARGB_8888, false)
+                        rawFrame.recycle()
+                        copied
+                    } else {
+                        rawFrame
                     }
-                    scaled.getPixels(reusedPixels, 0, w, 0, 0, w, h)
-                    scaled.recycle()
+                    if (softFrame != null) {
+                        val scaled = scaleToMaxWidth(softFrame, 640)
+                        if (scaled !== softFrame) softFrame.recycle()
+                        val w = scaled.width
+                        val h = scaled.height
+                        if (w >= 16 && h >= 16) {
+                            if (reusedPixels == null || reusedPixels.size != w * h || dispRing == null) {
+                                reusedPixels = IntArray(w * h)
+                                dispRing = Array(3) { Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888) }
+                            }
+                            scaled.getPixels(reusedPixels, 0, w, 0, 0, w, h)
+                            val outBmp = dispRing[ringIdx % 3]
+                            ringIdx++
+                            outBmp.setPixels(reusedPixels, 0, w, 0, 0, w, h)
 
-                    val outBmp = if (useA) dispA!! else dispB!!
-                    useA = !useA
-                    outBmp.setPixels(reusedPixels, 0, w, 0, 0, w, h)
-
-                    onFrame(
-                        VideoDecodedFrame.ArgbFrame(
-                            argb = reusedPixels,
-                            width = w,
-                            height = h,
-                            previewBitmap = outBmp,
-                            positionMs = posMs,
-                            durationMs = durationMs,
-                            decoderBackend = "Sync Retriever"
-                        )
-                    )
+                            onFrame(
+                                VideoDecodedFrame.ArgbFrame(
+                                    argb = reusedPixels,
+                                    width = w,
+                                    height = h,
+                                    previewBitmap = outBmp,
+                                    positionMs = posMs,
+                                    durationMs = durationMs,
+                                    decoderBackend = "Sync Retriever"
+                                )
+                            )
+                        }
+                        scaled.recycle()
+                    }
                 }
                 posMs += stepMs
                 if (posMs >= durationMs) {
@@ -310,10 +333,17 @@ class VideoTestRunner(private val context: Context) {
                 }
                 delay((1000L / targetFps).coerceAtLeast(16L))
             }
+            true
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
-            runBuiltIn50mScenario(controls, onFrame)
+            false
         } finally {
             try { retriever.release() } catch (_: Throwable) {}
+        }
+
+        if (!ok && coroutineContext.isActive) {
+            runBuiltIn50mScenario(controls, onFrame)
         }
     }
 
@@ -324,10 +354,9 @@ class VideoTestRunner(private val context: Context) {
         val w = 640
         val h = 360
         val drawBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val dispBmpA = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val dispBmpB = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val dispRing = Array(3) { Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888) }
         val reusedPixels = IntArray(w * h)
-        var useA = true
+        var ringIdx = 0
 
         val canvas = Canvas(drawBmp)
         val bgPaint = Paint()
@@ -374,7 +403,6 @@ class VideoTestRunner(private val context: Context) {
                 canvas.drawRect(0f, h * 0.42f, w.toFloat(), h.toFloat(), bgPaint)
                 canvas.drawRect(0f, h * 0.50f, w.toFloat(), h * 0.72f, roadPaint)
 
-                // Ambient swaying foliage noise
                 val sway = (sin(tick * 0.25) * 3.0).toFloat()
                 canvas.drawCircle(95f + sway, 130f, 26f, foliagePaint)
                 canvas.drawCircle(540f - sway, 135f, 30f, foliagePaint)
@@ -404,8 +432,8 @@ class VideoTestRunner(private val context: Context) {
                 canvas.drawText("50m Sim · ${fps}fps · ${speed}x · #$tick", 14f, 26f, textPaint)
 
                 drawBmp.getPixels(reusedPixels, 0, w, 0, 0, w, h)
-                val disp = if (useA) dispBmpA else dispBmpB
-                useA = !useA
+                val disp = dispRing[ringIdx % 3]
+                ringIdx++
                 disp.setPixels(reusedPixels, 0, w, 0, 0, w, h)
 
                 onFrame(

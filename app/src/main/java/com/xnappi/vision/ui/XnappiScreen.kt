@@ -35,6 +35,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -259,20 +260,24 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
             val bmp = state.videoFrame
             val aspect = (state.videoPlayback.videoWidth.toFloat() /
                 state.videoPlayback.videoHeight.coerceAtLeast(1)).coerceIn(0.45f, 2.2f)
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color.Black),
                 contentAlignment = Alignment.Center
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(aspect)
-                ) {
+                val maxW = maxWidth
+                val maxH = maxHeight
+                val boxModifier = if (maxW / aspect <= maxH) {
+                    Modifier.width(maxW).aspectRatio(aspect)
+                } else {
+                    Modifier.height(maxH).aspectRatio(aspect)
+                }
+                Box(modifier = boxModifier) {
                     if (bmp != null && !bmp.isRecycled) {
+                        val imageBmp = remember(bmp) { bmp.asImageBitmap() }
                         Image(
-                            bitmap = bmp.asImageBitmap(),
+                            bitmap = imageBmp,
                             contentDescription = "Video Test Preview",
                             contentScale = ContentScale.FillBounds,
                             modifier = Modifier.fillMaxSize()
@@ -627,7 +632,13 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
 
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 TextButton(
-                                    onClick = { videoPicker.launch(arrayOf("video/*")) },
+                                    onClick = {
+                                        try {
+                                            videoPicker.launch(arrayOf("video/*"))
+                                        } catch (_: Throwable) {
+                                            Toast.makeText(context, "No video picker available on device", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
                                     contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                     modifier = Modifier.height(26.dp)
                                 ) {
@@ -973,6 +984,8 @@ private fun CameraPreviewSurface(
     val lifecycleOwner = LocalLifecycleOwner.current
     val executor = remember { Executors.newSingleThreadExecutor() }
     var cameraRef by remember { mutableStateOf<Camera?>(null) }
+    var providerRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var analysisRef by remember { mutableStateOf<ImageAnalysis?>(null) }
 
     val previewView = remember {
         PreviewView(context).apply {
@@ -1048,7 +1061,9 @@ private fun CameraPreviewSurface(
                 }
             } catch (_: Throwable) {}
 
+            providerRef = provider
             val analysis = analysisBuilder.build().also { ia ->
+                analysisRef = ia
                 ia.setAnalyzer(executor) { proxy ->
                     onAnalyzeImage(proxy)
                 }
@@ -1104,7 +1119,9 @@ private fun CameraPreviewSurface(
 
     DisposableEffect(Unit) {
         onDispose {
-            executor.shutdown()
+            try { analysisRef?.clearAnalyzer() } catch (_: Throwable) {}
+            try { providerRef?.unbindAll() } catch (_: Throwable) {}
+            try { executor.shutdown() } catch (_: Throwable) {}
         }
     }
 

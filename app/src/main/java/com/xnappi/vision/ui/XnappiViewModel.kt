@@ -40,6 +40,8 @@ import com.xnappi.vision.video.VideoDecodedFrame
 import com.xnappi.vision.video.VideoTestRunner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -49,6 +51,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Calendar
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.hypot
 
@@ -151,18 +154,30 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     private val isVideoFrameRunning = AtomicBoolean(false)
     private val isCleared = AtomicBoolean(false)
 
-    private val heatmapArgbBuffer = IntArray(NativeCore.HEATMAP_W * NativeCore.HEATMAP_H)
-    private var heatmapBmpA: Bitmap = Bitmap.createBitmap(NativeCore.HEATMAP_W, NativeCore.HEATMAP_H, Bitmap.Config.ARGB_8888)
-    private var heatmapBmpB: Bitmap = Bitmap.createBitmap(NativeCore.HEATMAP_W, NativeCore.HEATMAP_H, Bitmap.Config.ARGB_8888)
-    private var useHeatmapA = true
+    // Dedicated single-thread executor for TFLite GPU/NNAPI EGL context affinity (prevents SIGSEGV)
+    private val tfliteExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "XnappiTFLiteWorker").apply { isDaemon = true }
+    }
+    private val tfliteDispatcher = tfliteExecutor.asCoroutineDispatcher()
+    private val videoBufLock = Any()
+    private val snapLock = Any()
 
-    // Double-buffered video preview buffers (eliminates per-frame GC churn!)
+    private val toneGenerator: ToneGenerator? by lazy {
+        try { ToneGenerator(AudioManager.STREAM_ALARM, 80) } catch (_: Throwable) { null }
+    }
+
+    private val heatmapArgbBuffer = IntArray(NativeCore.HEATMAP_W * NativeCore.HEATMAP_H)
+    private val heatmapRing = Array(3) {
+        Bitmap.createBitmap(NativeCore.HEATMAP_W, NativeCore.HEATMAP_H, Bitmap.Config.ARGB_8888)
+    }
+    private var heatmapRingIdx = 0
+
+    // Triple-buffered video preview buffers (RenderThread + Compose + decoder never race on setPixels)
     private var videoDispW = 0
     private var videoDispH = 0
     private var videoArgbBuf: IntArray = IntArray(0)
-    private var videoBmpA: Bitmap? = null
-    private var videoBmpB: Bitmap? = null
-    private var useVideoA = true
+    private var videoBmpRing: Array<Bitmap>? = null
+    private var videoRingIdx = 0
 
     private var latestSnapshotArgb: IntArray? = null
     private var latestSnapW = 0
@@ -192,7 +207,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     init {
         videoControls.targetFps.set(_uiState.value.videoProfile.cameraTargetFps)
 
-        viewModelScope.launch(Dispatchers.Default) {
+        viewModelScope.launch(tfliteDispatcher) {
             nativeHandle = try {
                 NativeCore.nativeCreateEngine()
             } catch (_: Throwable) {
@@ -461,7 +476,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     fun setAcceleratorMode(mode: AcceleratorMode) {
         store.saveAcceleratorMode(mode)
         _uiState.update { it.copy(requestedAccelerator = mode) }
-        viewModelScope.launch(Dispatchers.Default) {
+        viewModelScope.launch(tfliteDispatcher) {
             val (winner, summary) = detector.benchmarkAndSelectFastest(mode)
             fastestBenchmarkedBackend = winner
             activeBackend = winner
@@ -511,18 +526,21 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun captureManualSnapshot() {
-        val snap = latestSnapshotArgb
-        val w = latestSnapW
-        val h = latestSnapH
-        if (snap == null || w <= 0 || h <= 0) {
+        val snapCopy: IntArray?
+        val w: Int
+        val h: Int
+        synchronized(snapLock) {
+            snapCopy = latestSnapshotArgb?.copyOf()
+            w = latestSnapW
+            h = latestSnapH
+        }
+        if (snapCopy == null || w <= 0 || h <= 0 || snapCopy.size < w * h) {
             _uiState.update { it.copy(statusMessage = "Wait for a frame to capture snapshot") }
             return
         }
-        val bmp = Bitmap.createBitmap(snap, w, h, Bitmap.Config.ARGB_8888)
+        val bmp = Bitmap.createBitmap(snapCopy, w, h, Bitmap.Config.ARGB_8888)
         val annotated = mediaCapture.renderAnnotatedSnapshot(bmp, _uiState.value.detections, _uiState.value.rois)
         val uri = mediaCapture.saveSnapshotToGallery(annotated, "manual", _uiState.value.pushSettings.jpegQuality)?.toString()
-        annotated.recycle()
-        bmp.recycle()
         _uiState.update {
             it.copy(statusMessage = if (uri != null) "Snapshot saved to Pictures/Xnappi" else "Snapshot failed")
         }
@@ -608,9 +626,14 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun startVideoTestLoop(uri: Uri?) {
-        videoJob?.cancel()
+        val prev = videoJob
         videoJob = viewModelScope.launch(Dispatchers.Default) {
+            try {
+                prev?.cancelAndJoin()
+            } catch (_: Throwable) {}
+            if (!isActive || isCleared.get()) return@launch
             videoRunner.streamFrames(uri, videoControls) { frame ->
+                if (!isActive || isCleared.get()) return@streamFrames
                 when (frame) {
                     is VideoDecodedFrame.YuvFrame -> analyzeVideoYuvFrame(frame)
                     is VideoDecodedFrame.ArgbFrame -> analyzeVideoArgbFrame(frame)
@@ -732,9 +755,13 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             val h = imageProxy.height
             val rot = imageProxy.imageInfo.rotationDegrees
 
+            val yOff = yPlane.buffer.position()
+            val uOff = uPlane.buffer.position()
+            val vOff = vPlane.buffer.position()
+
             if (state.isCalibrating) {
                 NativeCore.nativeAddCalibrationSampleY(
-                    nativeHandle, yPlane.buffer, w, h, yPlane.rowStride, rot, roiFlat
+                    nativeHandle, yPlane.buffer, yOff, w, h, yPlane.rowStride, rot, roiFlat
                 )
                 advanceCalibrationStep(isVideo = false)
             }
@@ -742,6 +769,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             val rawMotion = NativeCore.nativeAnalyzeYPlane(
                 nativeHandle,
                 yPlane.buffer,
+                yOff,
                 w,
                 h,
                 yPlane.rowStride,
@@ -783,7 +811,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
 
             synchronized(detector.rgbInputBuffer) {
                 NativeCore.nativeExtractYuvCropToRgb(
-                    yPlane.buffer, uPlane.buffer, vPlane.buffer,
+                    yPlane.buffer, yOff, uPlane.buffer, uOff, vPlane.buffer, vOff,
                     w, h, yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
                     rot, cx0, cy0, cx1, cy1, nightGain,
                     detector.rgbInputBuffer, ObjectDetectorEngine.INPUT_SIZE
@@ -795,17 +823,19 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             val snapH = if (rot == 90 || rot == 270) w else h
             val snapshotArgb = IntArray(snapW * snapH)
             NativeCore.nativeYuvToArgbRotated(
-                yPlane.buffer, uPlane.buffer, vPlane.buffer,
+                yPlane.buffer, yOff, uPlane.buffer, uOff, vPlane.buffer, vOff,
                 w, h, yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
                 rot, snapW, snapH, snapshotArgb
             )
-            latestSnapshotArgb = snapshotArgb
-            latestSnapW = snapW
-            latestSnapH = snapH
+            synchronized(snapLock) {
+                latestSnapshotArgb = snapshotArgb
+                latestSnapW = snapW
+                latestSnapH = snapH
+            }
 
             val triggeredRoiId = motion.triggeredRoiId
             val targetRoi = rois.firstOrNull { it.id == triggeredRoiId }
-            viewModelScope.launch(Dispatchers.Default) {
+            viewModelScope.launch(tfliteDispatcher) {
                 try {
                     val (boxes, inferMs) = detector.detectFromWorkerBuffer(
                         cx0, cy0, cx1, cy1, triggeredRoiId, profile, targetRoi
@@ -833,53 +863,68 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun ensureVideoDispBuffers(srcW: Int, srcH: Int, rot: Int): Pair<Int, Int> {
+    private fun ensureVideoDispBuffersLocked(srcW: Int, srcH: Int, rot: Int): Pair<Int, Int> {
         val rawDispW = if (rot == 90 || rot == 270) srcH else srcW
         val rawDispH = if (rot == 90 || rot == 270) srcW else srcH
-        val targetW = rawDispW.coerceAtMost(640)
-        val targetH = ((rawDispH.toFloat() / rawDispW.coerceAtLeast(1)) * targetW).toInt().coerceAtLeast(64)
-        if (targetW != videoDispW || targetH != videoDispH || videoBmpA == null || videoBmpB == null) {
+        val targetW = rawDispW.coerceIn(64, 640)
+        val targetH = ((rawDispH.toFloat() / rawDispW.coerceAtLeast(1)) * targetW).toInt().coerceIn(64, 1140)
+        if (targetW != videoDispW || targetH != videoDispH || videoBmpRing == null) {
             videoDispW = targetW
             videoDispH = targetH
             videoArgbBuf = IntArray(targetW * targetH)
-            videoBmpA = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-            videoBmpB = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            videoBmpRing = Array(3) { Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888) }
         }
         return Pair(targetW, targetH)
     }
 
     private fun analyzeVideoYuvFrame(frame: VideoDecodedFrame.YuvFrame) {
-        if (nativeHandle == 0L || !isVideoFrameRunning.compareAndSet(false, true)) {
+        if (isCleared.get() || nativeHandle == 0L || !isVideoFrameRunning.compareAndSet(false, true)) {
             return
         }
         try {
             val state = _uiState.value
+            if (state.feedSource != FeedSource.VIDEO_TEST) return
             val profile = state.videoProfile
             val nowNs = SystemClock.elapsedRealtimeNanos()
             updateFeedFps(nowNs)
 
             val img = frame.image
-            if (img.planes.size < 3) return
+            if (img.planes.size < 3 || img.width < 16 || img.height < 16) return
             val yPlane = img.planes[0]
             val uPlane = img.planes[1]
             val vPlane = img.planes[2]
+            if (!yPlane.buffer.isDirect || !uPlane.buffer.isDirect || !vPlane.buffer.isDirect) return
+            val yOff = yPlane.buffer.position()
+            val uOff = uPlane.buffer.position()
+            val vOff = vPlane.buffer.position()
             val w = img.width
             val h = img.height
             val rot = frame.rotationDeg
 
-            // Render smooth preview frame into pre-allocated double buffer (zero GC churn!)
-            val (outW, outH) = ensureVideoDispBuffers(w, h, rot)
-            NativeCore.nativeYuvToArgbRotated(
-                yPlane.buffer, uPlane.buffer, vPlane.buffer,
-                w, h, yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
-                rot, outW, outH, videoArgbBuf
-            )
-            val dispBmp = if (useVideoA) videoBmpA!! else videoBmpB!!
-            useVideoA = !useVideoA
-            dispBmp.setPixels(videoArgbBuf, 0, outW, 0, 0, outW, outH)
-            latestSnapshotArgb = videoArgbBuf
-            latestSnapW = outW
-            latestSnapH = outH
+            val dispBmp: Bitmap
+            val outW: Int
+            val outH: Int
+            val snapCopy: IntArray
+            synchronized(videoBufLock) {
+                val dims = ensureVideoDispBuffersLocked(w, h, rot)
+                outW = dims.first
+                outH = dims.second
+                NativeCore.nativeYuvToArgbRotated(
+                    yPlane.buffer, yOff, uPlane.buffer, uOff, vPlane.buffer, vOff,
+                    w, h, yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
+                    rot, outW, outH, videoArgbBuf
+                )
+                val ring = videoBmpRing!!
+                dispBmp = ring[videoRingIdx % 3]
+                videoRingIdx++
+                dispBmp.setPixels(videoArgbBuf, 0, outW, 0, 0, outW, outH)
+                snapCopy = videoArgbBuf.copyOf()
+            }
+            synchronized(snapLock) {
+                latestSnapshotArgb = snapCopy
+                latestSnapW = outW
+                latestSnapH = outH
+            }
 
             _uiState.update {
                 it.copy(
@@ -906,14 +951,14 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
 
             if (state.isCalibrating) {
                 NativeCore.nativeAddCalibrationSampleY(
-                    nativeHandle, yPlane.buffer, w, h, yPlane.rowStride, rot, roiFlat
+                    nativeHandle, yPlane.buffer, yOff, w, h, yPlane.rowStride, rot, roiFlat
                 )
                 advanceCalibrationStep(isVideo = true)
             }
 
             val rawMotion = NativeCore.nativeAnalyzeYPlane(
                 nativeHandle,
-                yPlane.buffer, w, h, yPlane.rowStride, rot,
+                yPlane.buffer, yOff, w, h, yPlane.rowStride, rot,
                 roiFlat, profile.sensitivity, profile.minAreaPct, profile.strideStep
             )
             val motion = NativeCore.parseMotionAnalysis(rawMotion, rois.size)
@@ -947,7 +992,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
 
             synchronized(detector.rgbInputBuffer) {
                 NativeCore.nativeExtractYuvCropToRgb(
-                    yPlane.buffer, uPlane.buffer, vPlane.buffer,
+                    yPlane.buffer, yOff, uPlane.buffer, uOff, vPlane.buffer, vOff,
                     w, h, yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
                     rot, cx0, cy0, cx1, cy1, nightGain,
                     detector.rgbInputBuffer, ObjectDetectorEngine.INPUT_SIZE
@@ -955,10 +1000,9 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                 detector.snapshotRgbBufferIntoWorker()
             }
 
-            val snapCopy = videoArgbBuf.copyOf()
             val triggeredRoiId = motion.triggeredRoiId
             val targetRoi = rois.firstOrNull { it.id == triggeredRoiId }
-            viewModelScope.launch(Dispatchers.Default) {
+            viewModelScope.launch(tfliteDispatcher) {
                 try {
                     val (boxes, inferMs) = detector.detectFromWorkerBuffer(
                         cx0, cy0, cx1, cy1, triggeredRoiId, profile, targetRoi
@@ -987,18 +1031,23 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun analyzeVideoArgbFrame(frame: VideoDecodedFrame.ArgbFrame) {
-        if (nativeHandle == 0L || !isVideoFrameRunning.compareAndSet(false, true)) {
+        if (isCleared.get() || nativeHandle == 0L || !isVideoFrameRunning.compareAndSet(false, true)) {
             return
         }
         try {
             val state = _uiState.value
+            if (state.feedSource != FeedSource.VIDEO_TEST) return
             val profile = state.videoProfile
             val nowNs = SystemClock.elapsedRealtimeNanos()
             updateFeedFps(nowNs)
 
-            latestSnapshotArgb = frame.argb
-            latestSnapW = frame.width
-            latestSnapH = frame.height
+            if (frame.width < 16 || frame.height < 16 || frame.argb.size < frame.width * frame.height) return
+            val snapCopy = frame.argb.copyOf()
+            synchronized(snapLock) {
+                latestSnapshotArgb = snapCopy
+                latestSnapW = frame.width
+                latestSnapH = frame.height
+            }
 
             _uiState.update {
                 it.copy(
@@ -1025,14 +1074,14 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
 
             if (state.isCalibrating) {
                 NativeCore.nativeAddCalibrationSampleArgb(
-                    nativeHandle, frame.argb, frame.width, frame.height, roiFlat
+                    nativeHandle, snapCopy, frame.width, frame.height, roiFlat
                 )
                 advanceCalibrationStep(isVideo = true)
             }
 
             val rawMotion = NativeCore.nativeAnalyzeArgb(
                 nativeHandle,
-                frame.argb,
+                snapCopy,
                 frame.width,
                 frame.height,
                 roiFlat,
@@ -1071,17 +1120,16 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
 
             synchronized(detector.rgbInputBuffer) {
                 NativeCore.nativeExtractArgbCropToRgb(
-                    frame.argb, frame.width, frame.height,
+                    snapCopy, frame.width, frame.height,
                     cx0, cy0, cx1, cy1, nightGain,
                     detector.rgbInputBuffer, ObjectDetectorEngine.INPUT_SIZE
                 )
                 detector.snapshotRgbBufferIntoWorker()
             }
 
-            val snapCopy = frame.argb.copyOf()
             val triggeredRoiId = motion.triggeredRoiId
             val targetRoi = rois.firstOrNull { it.id == triggeredRoiId }
-            viewModelScope.launch(Dispatchers.Default) {
+            viewModelScope.launch(tfliteDispatcher) {
                 try {
                     val (boxes, inferMs) = detector.detectFromWorkerBuffer(
                         cx0, cy0, cx1, cy1, triggeredRoiId, profile, targetRoi
@@ -1113,9 +1161,9 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     private fun refreshHeatmapBitmap(palette: HeatmapPalette): Bitmap? {
         if (isCleared.get() || nativeHandle == 0L) return null
         NativeCore.nativeGetHeatmapArgb(nativeHandle, palette.code, heatmapArgbBuffer)
-        val target = if (useHeatmapA) heatmapBmpA else heatmapBmpB
+        val target = heatmapRing[heatmapRingIdx % 3]
         if (target.isRecycled) return null
-        useHeatmapA = !useHeatmapA
+        heatmapRingIdx++
         target.setPixels(
             heatmapArgbBuffer, 0, NativeCore.HEATMAP_W, 0, 0, NativeCore.HEATMAP_W, NativeCore.HEATMAP_H
         )
@@ -1215,7 +1263,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                     activeTracks.any { now - it.firstSeenMs >= dwellSec * 1000L }
                 }
             }
-            if (dwellMet) {
+            if (dwellMet && snapW > 0 && snapH > 0 && snapshotArgb.size >= snapW * snapH) {
                 val frameBmp = Bitmap.createBitmap(snapshotArgb, snapW, snapH, Bitmap.Config.ARGB_8888)
                 handleConfirmedDetections(
                     boxes = trackedBoxes,
@@ -1225,7 +1273,6 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                     targetRoi = targetRoi,
                     allowVideoClip = allowVideoClip
                 )
-                frameBmp.recycle()
             }
         }
     }
@@ -1455,7 +1502,6 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        annotated?.recycle()
 
         val event = DetectionEvent(
             id = now,
@@ -1483,8 +1529,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun playAlertTone() {
         try {
-            val tg = ToneGenerator(AudioManager.STREAM_ALARM, 80)
-            tg.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 350)
+            toneGenerator?.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 350)
         } catch (_: Throwable) {
         }
     }
@@ -1520,7 +1565,11 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         clipStopJob?.cancel()
         telemetryJob?.cancel()
         mediaCapture.stopClipRecording()
-        detector.closeInterpreter()
+        try { toneGenerator?.release() } catch (_: Throwable) {}
+        tfliteExecutor.execute {
+            detector.closeInterpreter()
+        }
+        tfliteExecutor.shutdown()
         val h = nativeHandle
         nativeHandle = 0L
         if (h != 0L && !isVideoFrameRunning.get() && !isAiRunning.get()) {

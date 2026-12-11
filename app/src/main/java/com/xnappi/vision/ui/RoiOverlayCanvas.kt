@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -88,22 +89,32 @@ fun RoiOverlayCanvas(
         }
     }
 
+    val curRois by rememberUpdatedState(rois)
+    val curSelectedId by rememberUpdatedState(selectedRoiId)
+    val curTripwire by rememberUpdatedState(tripwire)
+    val curDrawMode by rememberUpdatedState(drawRoiMode)
+    val curHide by rememberUpdatedState(hideOverlays)
+    val curOnSelect by rememberUpdatedState(onSelectRoi)
+    val curOnAdd by rememberUpdatedState(onAddRoi)
+    val curOnUpdateRoi by rememberUpdatedState(onUpdateRoi)
+    val curOnUpdateTripwire by rememberUpdatedState(onUpdateTripwire)
+
     Canvas(
         modifier = modifier
             .fillMaxSize()
-            .pointerInput(drawRoiMode, hideOverlays, rois) {
+            .pointerInput(Unit) {
                 detectTapGestures { tap ->
-                    if (drawRoiMode || hideOverlays) return@detectTapGestures
+                    if (curDrawMode || curHide) return@detectTapGestures
                     val nx = tap.x / size.width.coerceAtLeast(1)
                     val ny = tap.y / size.height.coerceAtLeast(1)
-                    val hit = rois.lastOrNull { nx in it.x0..it.x1 && ny in it.y0..it.y1 }
-                    onSelectRoi(hit?.id)
+                    val hit = curRois.lastOrNull { nx in it.x0..it.x1 && ny in it.y0..it.y1 }
+                    curOnSelect(hit?.id)
                 }
             }
-            .pointerInput(drawRoiMode, hideOverlays, rois, selectedRoiId, tripwire) {
+            .pointerInput(Unit) {
                 detectDragGestures(
                     onDragStart = { start ->
-                        if (hideOverlays) {
+                        if (curHide) {
                             dragMode = DragMode.NONE
                             return@detectDragGestures
                         }
@@ -111,20 +122,23 @@ fun RoiOverlayCanvas(
                         val h = size.height.coerceAtLeast(1).toFloat()
                         val nx = (start.x / w).coerceIn(0f, 1f)
                         val ny = (start.y / h).coerceIn(0f, 1f)
+                        val tw = curTripwire
+                        val list = curRois
+                        val selId = curSelectedId
 
-                        if (drawRoiMode) {
+                        if (curDrawMode) {
                             dragMode = DragMode.DRAW_NEW
                             draftStart = Offset(nx, ny)
                             draftEnd = Offset(nx, ny)
-                        } else if (tripwire.enabled && hypot((nx - tripwire.x0) * w, (ny - tripwire.y0) * h) < 58f) {
+                        } else if (tw.enabled && hypot((nx - tw.x0) * w, (ny - tw.y0) * h) < 58f) {
                             dragMode = DragMode.TRIPWIRE_P0
-                        } else if (tripwire.enabled && hypot((nx - tripwire.x1) * w, (ny - tripwire.y1) * h) < 58f) {
+                        } else if (tw.enabled && hypot((nx - tw.x1) * w, (ny - tw.y1) * h) < 58f) {
                             dragMode = DragMode.TRIPWIRE_P1
                         } else {
                             // Prioritize selected ROI for corner handles, then reverse draw order
                             val ordered = buildList {
-                                rois.firstOrNull { it.id == selectedRoiId }?.let { add(it) }
-                                rois.asReversed().forEach { if (it.id != selectedRoiId) add(it) }
+                                list.firstOrNull { it.id == selId }?.let { add(it) }
+                                list.asReversed().forEach { if (it.id != selId) add(it) }
                             }
                             val hitThreshold = 54f
                             var matchedMode = DragMode.NONE
@@ -154,13 +168,13 @@ fun RoiOverlayCanvas(
                             if (matchedId != null) {
                                 dragMode = matchedMode
                                 draggingRoiId = matchedId
-                                onSelectRoi(matchedId)
+                                curOnSelect(matchedId)
                             } else {
                                 val insideHit = ordered.firstOrNull { nx in it.x0..it.x1 && ny in it.y0..it.y1 }
                                 if (insideHit != null) {
                                     dragMode = DragMode.MOVE_ROI
                                     draggingRoiId = insideHit.id
-                                    onSelectRoi(insideHit.id)
+                                    curOnSelect(insideHit.id)
                                 } else {
                                     dragMode = DragMode.NONE
                                     draggingRoiId = null
@@ -175,6 +189,8 @@ fun RoiOverlayCanvas(
                         val h = size.height.coerceAtLeast(1).toFloat()
                         val dx = dragAmount.x / w
                         val dy = dragAmount.y / h
+                        val list = curRois
+                        val tw = curTripwire
 
                         when (dragMode) {
                             DragMode.DRAW_NEW -> {
@@ -185,42 +201,42 @@ fun RoiOverlayCanvas(
                                 )
                             }
                             DragMode.MOVE_ROI -> {
-                                val target = rois.firstOrNull { it.id == draggingRoiId } ?: return@detectDragGestures
+                                val target = list.firstOrNull { it.id == draggingRoiId } ?: return@detectDragGestures
                                 val rw = target.x1 - target.x0
                                 val rh = target.y1 - target.y0
                                 val nx0 = (target.x0 + dx).coerceIn(0.01f, 0.99f - rw)
                                 val ny0 = (target.y0 + dy).coerceIn(0.01f, 0.99f - rh)
-                                onUpdateRoi(target.id, nx0, ny0, nx0 + rw, ny0 + rh)
+                                curOnUpdateRoi(target.id, nx0, ny0, nx0 + rw, ny0 + rh)
                             }
                             DragMode.RESIZE_TL -> {
-                                val target = rois.firstOrNull { it.id == draggingRoiId } ?: return@detectDragGestures
+                                val target = list.firstOrNull { it.id == draggingRoiId } ?: return@detectDragGestures
                                 val nx0 = (target.x0 + dx).coerceIn(0.01f, target.x1 - 0.06f)
                                 val ny0 = (target.y0 + dy).coerceIn(0.01f, target.y1 - 0.06f)
-                                onUpdateRoi(target.id, nx0, ny0, target.x1, target.y1)
+                                curOnUpdateRoi(target.id, nx0, ny0, target.x1, target.y1)
                             }
                             DragMode.RESIZE_TR -> {
-                                val target = rois.firstOrNull { it.id == draggingRoiId } ?: return@detectDragGestures
+                                val target = list.firstOrNull { it.id == draggingRoiId } ?: return@detectDragGestures
                                 val nx1 = (target.x1 + dx).coerceIn(target.x0 + 0.06f, 0.99f)
                                 val ny0 = (target.y0 + dy).coerceIn(0.01f, target.y1 - 0.06f)
-                                onUpdateRoi(target.id, target.x0, ny0, nx1, target.y1)
+                                curOnUpdateRoi(target.id, target.x0, ny0, nx1, target.y1)
                             }
                             DragMode.RESIZE_BL -> {
-                                val target = rois.firstOrNull { it.id == draggingRoiId } ?: return@detectDragGestures
+                                val target = list.firstOrNull { it.id == draggingRoiId } ?: return@detectDragGestures
                                 val nx0 = (target.x0 + dx).coerceIn(0.01f, target.x1 - 0.06f)
                                 val ny1 = (target.y1 + dy).coerceIn(target.y0 + 0.06f, 0.99f)
-                                onUpdateRoi(target.id, nx0, target.y0, target.x1, ny1)
+                                curOnUpdateRoi(target.id, nx0, target.y0, target.x1, ny1)
                             }
                             DragMode.RESIZE_BR -> {
-                                val target = rois.firstOrNull { it.id == draggingRoiId } ?: return@detectDragGestures
+                                val target = list.firstOrNull { it.id == draggingRoiId } ?: return@detectDragGestures
                                 val nx1 = (target.x1 + dx).coerceIn(target.x0 + 0.06f, 0.99f)
                                 val ny1 = (target.y1 + dy).coerceIn(target.y0 + 0.06f, 0.99f)
-                                onUpdateRoi(target.id, target.x0, target.y0, nx1, ny1)
+                                curOnUpdateRoi(target.id, target.x0, target.y0, nx1, ny1)
                             }
                             DragMode.TRIPWIRE_P0 -> {
-                                onUpdateTripwire(tripwire.x0 + dx, tripwire.y0 + dy, tripwire.x1, tripwire.y1)
+                                curOnUpdateTripwire(tw.x0 + dx, tw.y0 + dy, tw.x1, tw.y1)
                             }
                             DragMode.TRIPWIRE_P1 -> {
-                                onUpdateTripwire(tripwire.x0, tripwire.y0, tripwire.x1 + dx, tripwire.y1 + dy)
+                                curOnUpdateTripwire(tw.x0, tw.y0, tw.x1 + dx, tw.y1 + dy)
                             }
                             DragMode.NONE -> Unit
                         }
@@ -230,7 +246,7 @@ fun RoiOverlayCanvas(
                             val s = draftStart
                             val e = draftEnd
                             if (s != null && e != null && kotlin.math.abs(e.x - s.x) > 0.05f && kotlin.math.abs(e.y - s.y) > 0.05f) {
-                                onAddRoi(s.x, s.y, e.x, e.y)
+                                curOnAdd(s.x, s.y, e.x, e.y)
                             }
                         }
                         draftStart = null

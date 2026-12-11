@@ -1,6 +1,11 @@
 package com.xnappi.vision
 
 import android.Manifest
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.media.MediaMuxer
+import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import androidx.compose.ui.test.assertIsDisplayed
@@ -17,13 +22,17 @@ import com.xnappi.vision.model.SensitivityProfile
 import com.xnappi.vision.nativecore.NativeCore
 import com.xnappi.vision.ui.MainActivity
 import com.xnappi.vision.video.VideoControlHandle
+import com.xnappi.vision.video.VideoDecodedFrame
 import com.xnappi.vision.video.VideoTestRunner
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
 
 @RunWith(AndroidJUnit4::class)
 class XnappiInstrumentedTest {
@@ -64,7 +73,6 @@ class XnappiInstrumentedTest {
             )
             assertFalse(init.triggered)
 
-            // Subtle +26 luma target in both zones: only HighZone (S92) must trigger!
             val subtle = bg.clone()
             for (y in 90 until 130) {
                 for (x in 35 until 75) subtle[y * w + x] = 0xFF5A5E62.toInt()
@@ -77,7 +85,6 @@ class XnappiInstrumentedTest {
             assertTrue("High-sensitivity Zone 2 must trigger on subtle motion", res.triggered)
             assertTrue("Triggered ROI must be 2, was ${res.triggeredRoiId}", res.triggeredRoiId == 2)
 
-            // Skip Zone 2 via per-ROI pace flag -> must return -1.0f energy sentinel
             val pausedFlat = NativeCore.flattenRois(rois, SensitivityProfile(), booleanArrayOf(true, false))
             val resPaused = NativeCore.parseMotionAnalysis(
                 NativeCore.nativeAnalyzeArgb(handle, subtle, w, h, pausedFlat, 50, 0.20f, 2),
@@ -112,10 +119,10 @@ class XnappiInstrumentedTest {
             runner.streamFrames(null, controls) {
                 frames++
                 if (frames >= 12) {
-                    throw InterruptedException("done")
+                    this.cancel("done")
                 }
             }
-        } catch (_: InterruptedException) {
+        } catch (_: CancellationException) {
         }
         val elapsedMs = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
         val measuredFps = frames * 1000f / elapsedMs
@@ -123,23 +130,166 @@ class XnappiInstrumentedTest {
     }
 
     @Test
+    fun realMp4VideoRunnerDecodesFramesAndRunsNativeAnalysisSafely() = runBlocking {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val mp4File = File(ctx.cacheDir, "xnappi_test_clip.mp4")
+        if (mp4File.exists()) mp4File.delete()
+        createSampleMp4(mp4File, width = 320, height = 240, frameCount = 12)
+        assertTrue("Test MP4 must exist and be non-empty", mp4File.exists() && mp4File.length() > 500L)
+
+        val handle = NativeCore.nativeCreateEngine()
+        val runner = VideoTestRunner(ctx)
+        val controls = VideoControlHandle().apply { targetFps.set(30) }
+        val roiFlat = NativeCore.flattenRois(
+            listOf(RoiConfig(1, "Road", 0.1f, 0.1f, 0.9f, 0.9f, enabled = true, isMask = false, sensitivity = 70)),
+            SensitivityProfile()
+        )
+        var frames = 0
+        val argbOut = IntArray(320 * 240)
+        try {
+            runner.streamFrames(Uri.fromFile(mp4File), controls) { decoded ->
+                when (decoded) {
+                    is VideoDecodedFrame.YuvFrame -> {
+                        val img = decoded.image
+                        val yp = img.planes[0]
+                        val up = img.planes[1]
+                        val vp = img.planes[2]
+                        NativeCore.nativeYuvToArgbRotated(
+                            yp.buffer, yp.buffer.position(),
+                            up.buffer, up.buffer.position(),
+                            vp.buffer, vp.buffer.position(),
+                            img.width, img.height,
+                            yp.rowStride, up.rowStride, up.pixelStride,
+                            decoded.rotationDeg, 320, 240, argbOut
+                        )
+                        NativeCore.nativeAnalyzeYPlane(
+                            handle, yp.buffer, yp.buffer.position(),
+                            img.width, img.height, yp.rowStride,
+                            decoded.rotationDeg, roiFlat, 70, 0.25f, 2
+                        )
+                    }
+                    is VideoDecodedFrame.ArgbFrame -> {
+                        NativeCore.nativeAnalyzeArgb(
+                            handle, decoded.argb, decoded.width, decoded.height,
+                            roiFlat, 70, 0.25f, 2
+                        )
+                    }
+                }
+                frames++
+                if (frames >= 6) {
+                    this.cancel("done")
+                }
+            }
+        } catch (_: CancellationException) {
+        } finally {
+            NativeCore.nativeDestroyEngine(handle)
+            mp4File.delete()
+        }
+        assertTrue("Expected at least 6 frames from real MP4, got $frames", frames >= 6)
+    }
+
+    @Test
     fun mainActivityTelemetryHideUiFpsAndSheetsWork() {
         composeRule.onNodeWithTag("app_title").assertIsDisplayed()
         composeRule.onNodeWithTag("telemetry_bar").assertIsDisplayed()
 
-        // Toggle Hide All Controls -> hides HUD & leaves only detection boxes + unhide button
+        // Switch to Video Test and let live 50m Sim + Stage1 + Stage2 AI execute smoothly
+        composeRule.onNodeWithTag("btn_switch_source").assertIsDisplayed().performClick()
+        Thread.sleep(1600)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("btn_video_play_pause").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("btn_video_play_pause").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("btn_auto_calib").assertIsDisplayed().performClick()
+
+        // Toggle Hide All Controls while Video Test is active -> box-only mode
         composeRule.onNodeWithTag("btn_toggle_ui").assertIsDisplayed().performClick()
+        Thread.sleep(600)
         composeRule.onNodeWithTag("btn_toggle_ui").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("app_title").assertIsDisplayed()
         composeRule.onNodeWithTag("telemetry_bar").assertIsDisplayed()
 
-        // Switch to Video Test and verify transport controls + auto-calib
-        composeRule.onNodeWithTag("btn_switch_source").assertIsDisplayed().performClick()
-        composeRule.onNodeWithTag("btn_video_play_pause").assertIsDisplayed().performClick()
-        composeRule.onNodeWithTag("btn_auto_calib").assertIsDisplayed().performClick()
-
         // Open ROIs & Hardware sheets
         composeRule.onNodeWithTag("btn_sheet_rois").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
+    }
+
+    private fun createSampleMp4(outFile: File, width: Int, height: Int, frameCount: Int) {
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            setInteger(MediaFormat.KEY_BIT_RATE, 400_000)
+            setInteger(MediaFormat.KEY_FRAME_RATE, 15)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        }
+        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        encoder.start()
+
+        val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        var trackIndex = -1
+        var muxerStarted = false
+        val bufferInfo = MediaCodec.BufferInfo()
+        val frameSize = width * height * 3 / 2
+        val yuvFrame = ByteArray(frameSize)
+        var sentFrames = 0
+        var eosSent = false
+
+        try {
+            while (true) {
+                if (!eosSent) {
+                    val inIdx = encoder.dequeueInputBuffer(5_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = encoder.getInputBuffer(inIdx)
+                        if (sentFrames < frameCount && inBuf != null) {
+                            inBuf.clear()
+                            yuvFrame.fill(128.toByte())
+                            // Paint moving bright block in Y plane
+                            val bx = 40 + sentFrames * 12
+                            for (y in 80 until 140) {
+                                for (x in bx until (bx + 40).coerceAtMost(width)) {
+                                    yuvFrame[y * width + x] = 230.toByte()
+                                }
+                            }
+                            inBuf.put(yuvFrame, 0, frameSize.coerceAtMost(inBuf.capacity()))
+                            val ptsUs = sentFrames * 66_666L
+                            encoder.queueInputBuffer(inIdx, 0, frameSize.coerceAtMost(inBuf.capacity()), ptsUs, 0)
+                            sentFrames++
+                        } else {
+                            encoder.queueInputBuffer(inIdx, 0, 0, sentFrames * 66_666L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            eosSent = true
+                        }
+                    }
+                }
+
+                val outIdx = encoder.dequeueOutputBuffer(bufferInfo, 5_000L)
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        if (!muxerStarted) {
+                            trackIndex = muxer.addTrack(encoder.outputFormat)
+                            muxer.start()
+                            muxerStarted = true
+                        }
+                    }
+                    outIdx >= 0 -> {
+                        val outBuf = encoder.getOutputBuffer(outIdx)
+                        if (outBuf != null && bufferInfo.size > 0 && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && muxerStarted) {
+                            outBuf.position(bufferInfo.offset)
+                            outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                            muxer.writeSampleData(trackIndex, outBuf, bufferInfo)
+                        }
+                        encoder.releaseOutputBuffer(outIdx, false)
+                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            break
+                        }
+                    }
+                }
+            }
+        } finally {
+            try { encoder.stop() } catch (_: Throwable) {}
+            try { encoder.release() } catch (_: Throwable) {}
+            if (muxerStarted) {
+                try { muxer.stop() } catch (_: Throwable) {}
+            }
+            try { muxer.release() } catch (_: Throwable) {}
+        }
     }
 }
