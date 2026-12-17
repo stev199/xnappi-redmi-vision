@@ -197,7 +197,7 @@ class XnappiInstrumentedTest {
         composeRule.onNodeWithTag("app_title").assertIsDisplayed()
         composeRule.onNodeWithTag("telemetry_bar").assertIsDisplayed()
 
-        // Switch to Video Test and let live 50m Sim + Stage1 + Stage2 AI execute smoothly
+        // Switch to Video Test transport strip + Hide All Controls + ROIs sheet
         composeRule.onNodeWithTag("btn_switch_source").assertIsDisplayed().performClick()
         Thread.sleep(1600)
         composeRule.waitForIdle()

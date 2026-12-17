@@ -155,7 +155,7 @@ data class SensitivityProfile(
     val detectCar: Boolean = true,
     val detectAnimal: Boolean = true,
     val nightBoostGain: Float = 1.0f,
-    val autoNightBoost: Boolean = false,
+    val autoNightBoost: Boolean = true,
     val motionGateEnabled: Boolean = true,
     val ignoreStationaryCars: Boolean = true,
     val dwellSeconds: Int = 0,
@@ -249,7 +249,7 @@ data class VideoPlaybackState(
     val speedMultiplier: Float = 1.0f,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
-    val decoderBackend: String = "50m Sim",
+    val decoderBackend: String = "No Video",
     val videoWidth: Int = 640,
     val videoHeight: Int = 360
 )

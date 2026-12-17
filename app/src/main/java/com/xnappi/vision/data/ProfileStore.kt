@@ -314,7 +314,7 @@ class ProfileStore(context: Context) {
                 detectCar = o.optBoolean("detectCar", true),
                 detectAnimal = o.optBoolean("detectAnimal", true),
                 nightBoostGain = o.optDouble("nightBoostGain", 1.0).toFloat(),
-                autoNightBoost = o.optBoolean("autoNightBoost", false),
+                autoNightBoost = o.optBoolean("autoNightBoost", true),
                 motionGateEnabled = o.optBoolean("motionGateEnabled", true),
                 ignoreStationaryCars = o.optBoolean("ignoreStationaryCars", true),
                 dwellSeconds = o.optInt("dwellSeconds", 0).coerceIn(0, 15),

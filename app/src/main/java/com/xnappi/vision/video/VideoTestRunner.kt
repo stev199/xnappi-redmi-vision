@@ -2,9 +2,6 @@ package com.xnappi.vision.video
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
 import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -24,7 +21,6 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
-import kotlin.math.sin
 
 sealed class VideoDecodedFrame {
     data class YuvFrame(
@@ -61,7 +57,6 @@ class VideoTestRunner(private val context: Context) {
      * Crash-safe high-FPS sequential video decoder:
      * 1) ByteBuffer-mode MediaCodec (getOutputImage YUV_420_888) — avoids gralloc/UBWC ImageReader aborts on Qualcomm.
      * 2) MediaMetadataRetriever fallback (with HARDWARE->ARGB_8888 software copy guard).
-     * 3) Built-in triple-buffered 50m simulation scenario.
      */
     suspend fun streamFrames(
         videoUri: Uri?,
@@ -69,7 +64,6 @@ class VideoTestRunner(private val context: Context) {
         onFrame: (VideoDecodedFrame) -> Unit
     ) = withContext(Dispatchers.Default) {
         if (videoUri == null) {
-            runBuiltIn50mScenario(controls, onFrame)
             return@withContext
         }
 
@@ -344,123 +338,6 @@ class VideoTestRunner(private val context: Context) {
 
         if (!ok && coroutineContext.isActive) {
             runBuiltIn50mScenario(controls, onFrame)
-        }
-    }
-
-    private suspend fun runBuiltIn50mScenario(
-        controls: VideoControlHandle,
-        onFrame: (VideoDecodedFrame) -> Unit
-    ) {
-        val w = 640
-        val h = 360
-        val drawBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val dispRing = Array(3) { Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888) }
-        val reusedPixels = IntArray(w * h)
-        var ringIdx = 0
-
-        val canvas = Canvas(drawBmp)
-        val bgPaint = Paint()
-        val roadPaint = Paint().apply { color = Color.rgb(48, 54, 64) }
-        val foliagePaint = Paint().apply { color = Color.rgb(34, 68, 44) }
-        val personPaint = Paint().apply { color = Color.rgb(228, 210, 185) }
-        val coatPaint = Paint().apply { color = Color.rgb(35, 95, 165) }
-        val carPaint = Paint().apply { color = Color.rgb(210, 62, 54) }
-        val windowPaint = Paint().apply { color = Color.rgb(155, 200, 230) }
-        val animalPaint = Paint().apply { color = Color.rgb(205, 145, 70) }
-        val wheelPaint = Paint().apply { color = Color.rgb(20, 22, 26) }
-        val textPaint = Paint().apply {
-            color = Color.argb(200, 235, 240, 248)
-            textSize = 18f
-            isAntiAlias = true
-        }
-
-        val durationMs = 20_000L
-        var simPosMs = 0L
-        var tick = 0
-
-        try {
-            while (coroutineContext.isActive) {
-                val seek = controls.pendingSeekMs.getAndSet(-1L)
-                if (seek >= 0L) {
-                    simPosMs = seek.coerceIn(0L, durationMs)
-                    tick = (simPosMs / 33L).toInt()
-                }
-
-                val playing = controls.isPlaying.get()
-                val step = controls.stepOneFrame.getAndSet(false)
-                if (!playing && !step) {
-                    delay(35)
-                    continue
-                }
-
-                val tStart = SystemClock.elapsedRealtime()
-                val fps = controls.targetFps.get().coerceIn(5, 60)
-                val speed = controls.speedMultiplier.get().coerceIn(0.25f, 3.0f)
-
-                bgPaint.color = Color.rgb(28, 36, 48)
-                canvas.drawRect(0f, 0f, w.toFloat(), h * 0.42f, bgPaint)
-                bgPaint.color = Color.rgb(40, 48, 42)
-                canvas.drawRect(0f, h * 0.42f, w.toFloat(), h.toFloat(), bgPaint)
-                canvas.drawRect(0f, h * 0.50f, w.toFloat(), h * 0.72f, roadPaint)
-
-                val sway = (sin(tick * 0.25) * 3.0).toFloat()
-                canvas.drawCircle(95f + sway, 130f, 26f, foliagePaint)
-                canvas.drawCircle(540f - sway, 135f, 30f, foliagePaint)
-
-                // Walking 50m person in Zone 1
-                val px = 70f + ((tick * 2.4f) % 250f)
-                val py = 192f
-                canvas.drawCircle(px, py - 14f, 4.5f, personPaint)
-                canvas.drawRect(px - 4.5f, py - 9f, px + 4.5f, py + 5f, coatPaint)
-                canvas.drawRect(px - 4f, py + 5f, px - 1f, py + 15f, wheelPaint)
-                canvas.drawRect(px + 1f, py + 5f, px + 4f, py + 15f, wheelPaint)
-
-                // Driving vehicle in Zone 2
-                val cx = 360f + ((tick * 3.8f) % 215f)
-                val cy = 205f
-                canvas.drawRect(cx, cy - 14f, cx + 44f, cy + 4f, carPaint)
-                canvas.drawRect(cx + 8f, cy - 22f, cx + 34f, cy - 12f, windowPaint)
-                canvas.drawCircle(cx + 9f, cy + 5f, 5f, wheelPaint)
-                canvas.drawCircle(cx + 35f, cy + 5f, 5f, wheelPaint)
-
-                // Small trotting animal crossing bottom corridor
-                val ax = 140f + ((tick * 3.1f) % 360f)
-                val ay = 262f + (sin(tick * 0.4) * 3.0).toFloat()
-                canvas.drawRect(ax, ay - 8f, ax + 18f, ay, animalPaint)
-                canvas.drawCircle(ax + 19f, ay - 9f, 4f, animalPaint)
-
-                canvas.drawText("50m Sim · ${fps}fps · ${speed}x · #$tick", 14f, 26f, textPaint)
-
-                drawBmp.getPixels(reusedPixels, 0, w, 0, 0, w, h)
-                val disp = dispRing[ringIdx % 3]
-                ringIdx++
-                disp.setPixels(reusedPixels, 0, w, 0, 0, w, h)
-
-                onFrame(
-                    VideoDecodedFrame.ArgbFrame(
-                        argb = reusedPixels,
-                        width = w,
-                        height = h,
-                        previewBitmap = disp,
-                        positionMs = simPosMs,
-                        durationMs = durationMs,
-                        decoderBackend = "50m Sim Engine"
-                    )
-                )
-
-                val dtMs = (1000L / fps).coerceAtLeast(16L)
-                simPosMs += (dtMs * speed).toLong().coerceAtLeast(10L)
-                if (simPosMs >= durationMs) {
-                    if (controls.loopEnabled.get()) simPosMs = 0L else controls.isPlaying.set(false)
-                }
-                tick += speed.toInt().coerceAtLeast(1)
-
-                val elapsed = SystemClock.elapsedRealtime() - tStart
-                val remaining = (dtMs - elapsed).coerceAtLeast(4L)
-                delay(remaining)
-            }
-        } finally {
-            drawBmp.recycle()
         }
     }
 

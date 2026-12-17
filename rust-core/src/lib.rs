@@ -329,7 +329,13 @@ impl MotionRoiEngine {
                 continue;
             }
 
-            let roi_thresh = Self::sensitivity_to_luma_threshold(roi.sensitivity);
+            let base_roi_thresh = Self::sensitivity_to_luma_threshold(roi.sensitivity);
+            let roi_thresh = if avg_luma < 68.0 {
+                let night_scale = (0.56 + (avg_luma / 68.0) * 0.44).clamp(0.56, 1.0);
+                (base_roi_thresh * night_scale).max(4.5)
+            } else {
+                base_roi_thresh
+            };
             let roi_min_ratio = (roi.min_area_pct / 100.0).clamp(0.0005, 0.45);
 
             let gx0 = ((roi.x0 * gw as f32).floor() as usize).min(gw - 1);
@@ -674,6 +680,40 @@ pub fn argb_to_luma(argb: &[i32]) -> Vec<u8> {
     y
 }
 
+#[inline]
+fn build_night_luma_lut(hist: &[u32; 256], sample_count: u32, gain: f32) -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let total = sample_count.max(1);
+    let low_target = ((total as f32) * 0.03) as u32;
+    let high_target = ((total as f32) * 0.97) as u32;
+    let mut acc = 0u32;
+    let mut y_low = 0usize;
+    let mut y_high = 255usize;
+    let mut found_low = false;
+    for (idx, &c) in hist.iter().enumerate() {
+        acc += c;
+        if !found_low && acc >= low_target {
+            y_low = idx;
+            found_low = true;
+        }
+        if acc >= high_target {
+            y_high = idx;
+            break;
+        }
+    }
+    let min_span = (64.0 / gain.clamp(1.0, 2.5)).max(24.0);
+    let span = ((y_high as f32) - (y_low as f32)).max(min_span);
+    let gamma = (1.0 / (1.0 + (gain - 1.0) * 1.15)).clamp(0.42, 0.90);
+    for i in 0..256 {
+        let norm = (((i as f32) - (y_low as f32)) / span).clamp(0.0, 1.0);
+        let stretched = norm.powf(gamma) * 255.0;
+        let linear = ((i as f32) * gain / 255.0).clamp(0.0, 1.0).powf(0.72) * 255.0;
+        let blended = (stretched * 0.68 + linear * 0.32).clamp(0.0, 255.0);
+        lut[i] = blended as u8;
+    }
+    lut
+}
+
 pub fn extract_yuv420_crop_to_rgb_rotated(
     y_buf: &[u8],
     u_buf: &[u8],
@@ -702,6 +742,33 @@ pub fn extract_yuv420_crop_to_rgb_rotated(
     let gain = night_gain.clamp(1.0, 2.8);
     let apply_gain = gain > 1.05;
 
+    let night_lut: Option<[u8; 256]> = if apply_gain {
+        let mut hist = [0u32; 256];
+        let mut count = 0u32;
+        let grid = 24usize;
+        for gy in 0..grid {
+            let dy = cy0 + ((gy as f32 + 0.5) / grid as f32) * ch;
+            for gx in 0..grid {
+                let dx = cx0 + ((gx as f32 + 0.5) / grid as f32) * cw;
+                let (sxn, syn) = display_to_source_norm(dx, dy, rotation_deg);
+                let sx = ((sxn * src_w as f32) as usize).min(src_w - 1);
+                let sy = ((syn * src_h as f32) as usize).min(src_h - 1);
+                let y_raw = *y_buf.get(sy * y_stride + sx).unwrap_or(&0) as usize;
+                hist[y_raw] += 1;
+                count += 1;
+            }
+        }
+        Some(build_night_luma_lut(&hist, count, gain))
+    } else {
+        None
+    };
+    let denoise_y = apply_gain && gain >= 1.25 && src_w >= 4 && src_h >= 4;
+    let uv_scale = if apply_gain {
+        (1.0 / (1.0 + (gain - 1.0) * 0.45)).clamp(0.45, 1.0)
+    } else {
+        1.0
+    };
+
     for ty in 0..target_size {
         let dy = cy0 + ((ty as f32 + 0.5) / target_size as f32) * ch;
         for tx in 0..target_size {
@@ -709,23 +776,28 @@ pub fn extract_yuv420_crop_to_rgb_rotated(
             let (sxn, syn) = display_to_source_norm(dx, dy, rotation_deg);
             let sx = ((sxn * src_w as f32) as usize).min(src_w - 1);
             let sy = ((syn * src_h as f32) as usize).min(src_h - 1);
-
             let y_idx = sy * y_stride + sx;
             let uv_idx = (sy >> 1) * uv_stride + (sx >> 1) * uv_pixel_stride;
-
-            let y_raw = *y_buf.get(y_idx).unwrap_or(&0) as i32;
-            let y_val = if apply_gain {
-                ((y_raw as f32) * gain).min(255.0) as i32
+            let y_raw = *y_buf.get(y_idx).unwrap_or(&0) as usize;
+            let y_clean = if denoise_y {
+                let y_r = *y_buf.get(sy * y_stride + (sx + 1).min(src_w - 1)).unwrap_or(&(y_raw as u8)) as usize;
+                let y_d = *y_buf.get((sy + 1).min(src_h - 1) * y_stride + sx).unwrap_or(&(y_raw as u8)) as usize;
+                ((y_raw * 2 + y_r + y_d) >> 2).min(255)
             } else {
                 y_raw
             };
-            let u_val = *u_buf.get(uv_idx).unwrap_or(&128) as i32 - 128;
-            let v_val = *v_buf.get(uv_idx).unwrap_or(&128) as i32 - 128;
-
+            let y_val = if let Some(ref lut) = night_lut {
+                lut[y_clean] as i32
+            } else {
+                y_clean as i32
+            };
+            let u_raw = *u_buf.get(uv_idx).unwrap_or(&128) as i32 - 128;
+            let v_raw = *v_buf.get(uv_idx).unwrap_or(&128) as i32 - 128;
+            let u_val = if apply_gain { ((u_raw as f32) * uv_scale) as i32 } else { u_raw };
+            let v_val = if apply_gain { ((v_raw as f32) * uv_scale) as i32 } else { v_raw };
             let r = (y_val + ((359 * v_val) >> 8)).clamp(0, 255) as u8;
             let g = (y_val - ((88 * u_val + 183 * v_val) >> 8)).clamp(0, 255) as u8;
             let b = (y_val + ((454 * u_val) >> 8)).clamp(0, 255) as u8;
-
             let o = (ty * target_size + tx) * 3;
             out_rgb[o] = r;
             out_rgb[o + 1] = g;
@@ -759,16 +831,13 @@ pub fn yuv420_to_argb_rotated(
             let (sxn, syn) = display_to_source_norm(dx, dy, rotation_deg);
             let sx = ((sxn * src_w as f32) as usize).min(src_w - 1);
             let sy = ((syn * src_h as f32) as usize).min(src_h - 1);
-
             let y_val = *y_buf.get(sy * y_stride + sx).unwrap_or(&0) as i32;
             let uv_idx = (sy >> 1) * uv_stride + (sx >> 1) * uv_pixel_stride;
             let u_val = *u_buf.get(uv_idx).unwrap_or(&128) as i32 - 128;
             let v_val = *v_buf.get(uv_idx).unwrap_or(&128) as i32 - 128;
-
             let r = (y_val + ((359 * v_val) >> 8)).clamp(0, 255);
             let g = (y_val - ((88 * u_val + 183 * v_val) >> 8)).clamp(0, 255);
             let b = (y_val + ((454 * u_val) >> 8)).clamp(0, 255);
-
             out_argb[row_off + ox] = (0xFF << 24) | (r << 16) | (g << 8) | b;
         }
     }
@@ -793,11 +862,33 @@ pub fn extract_argb_crop_to_rgb(
     let sy0 = (crop_y0.clamp(0.0, 0.98) * height as f32) as usize;
     let sx1 = ((crop_x1.clamp(0.02, 1.0) * width as f32) as usize).clamp(sx0 + 1, width);
     let sy1 = ((crop_y1.clamp(0.02, 1.0) * height as f32) as usize).clamp(sy0 + 1, height);
-
     let cw = (sx1 - sx0) as f32;
     let ch = (sy1 - sy0) as f32;
     let gain = night_gain.clamp(1.0, 2.8);
     let apply_gain = gain > 1.05;
+
+    let night_lut: Option<[u8; 256]> = if apply_gain {
+        let mut hist = [0u32; 256];
+        let mut count = 0u32;
+        let grid = 24usize;
+        for gy in 0..grid {
+            let sy = (sy0 + ((gy as f32 + 0.5) * ch / grid as f32) as usize).min(height - 1);
+            let row = sy * width;
+            for gx in 0..grid {
+                let sx = (sx0 + ((gx as f32 + 0.5) * cw / grid as f32) as usize).min(width - 1);
+                let px = argb[row + sx];
+                let r = ((px >> 16) & 0xFF) as u32;
+                let g = ((px >> 8) & 0xFF) as u32;
+                let b = (px & 0xFF) as u32;
+                let y_raw = ((77 * r + 150 * g + 29 * b) >> 8).min(255) as usize;
+                hist[y_raw] += 1;
+                count += 1;
+            }
+        }
+        Some(build_night_luma_lut(&hist, count, gain))
+    } else {
+        None
+    };
 
     for ty in 0..target_size {
         let sy = (sy0 + ((ty as f32 + 0.5) * ch / target_size as f32) as usize).min(height - 1);
@@ -805,18 +896,25 @@ pub fn extract_argb_crop_to_rgb(
         for tx in 0..target_size {
             let sx = (sx0 + ((tx as f32 + 0.5) * cw / target_size as f32) as usize).min(width - 1);
             let px = argb[row + sx];
-            let mut r = ((px >> 16) & 0xFF) as f32;
-            let mut g = ((px >> 8) & 0xFF) as f32;
-            let mut b = (px & 0xFF) as f32;
-            if apply_gain {
-                r = (r * gain).min(255.0);
-                g = (g * gain).min(255.0);
-                b = (b * gain).min(255.0);
-            }
+            let r_f = ((px >> 16) & 0xFF) as f32;
+            let g_f = ((px >> 8) & 0xFF) as f32;
+            let b_f = (px & 0xFF) as f32;
+            let (r, g, b) = if let Some(ref lut) = night_lut {
+                let y_raw = ((0.299 * r_f + 0.587 * g_f + 0.114 * b_f) as usize).min(255);
+                let y_out = lut[y_raw] as f32;
+                let scale = if y_raw > 2 { (y_out / y_raw as f32).clamp(1.0, 6.5) } else { gain * 2.2 };
+                (
+                    (r_f * scale).clamp(0.0, 255.0) as u8,
+                    (g_f * scale).clamp(0.0, 255.0) as u8,
+                    (b_f * scale).clamp(0.0, 255.0) as u8,
+                )
+            } else {
+                (r_f as u8, g_f as u8, b_f as u8)
+            };
             let o = (ty * target_size + tx) * 3;
-            out_rgb[o] = r as u8;
-            out_rgb[o + 1] = g as u8;
-            out_rgb[o + 2] = b as u8;
+            out_rgb[o] = r;
+            out_rgb[o + 1] = g;
+            out_rgb[o + 2] = b;
         }
     }
 }
@@ -1472,5 +1570,30 @@ mod tests {
         engine.analyze_y_plane_display_aligned(&flicker, w, h, w, 0, &rois, 80, 0.20, 2);
         let parked_energy = engine.compute_box_motion_energy(0.15, 0.30, 0.65, 0.80);
         assert!(parked_energy < 0.04, "Edge corner flicker must NOT energize a parked car, got {}", parked_energy);
+    }
+
+    #[test]
+    fn night_vision_lut_lifts_dark_silhouettes_into_visible_contrast() {
+        let w = 64usize;
+        let h = 64usize;
+        let mut y = vec![8u8; w * h];
+        // Dim dark person silhouette at y=24 against dark night background y=8
+        for py in 16..48 {
+            for px in 24..40 {
+                y[py * w + px] = 24;
+            }
+        }
+        let u = vec![128u8; (w / 2) * (h / 2)];
+        let v = vec![128u8; (w / 2) * (h / 2)];
+        let mut rgb = vec![0u8; 32 * 32 * 3];
+        extract_yuv420_crop_to_rgb_rotated(
+            &y, &u, &v, w, h, w, w / 2, 1, 0,
+            0.0, 0.0, 1.0, 1.0, 2.2,
+            &mut rgb, 32,
+        );
+        let bg_sample = rgb[(2 * 32 + 2) * 3];
+        let person_sample = rgb[(16 * 32 + 16) * 3];
+        assert!(person_sample > 120, "Dark silhouette must lift >120 for MobileNetV1, got {}", person_sample);
+        assert!(person_sample - bg_sample > 55, "Night contrast separation must be strong: bg={}, person={}", bg_sample, person_sample);
     }
 }

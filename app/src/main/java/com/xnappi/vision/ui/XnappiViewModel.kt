@@ -295,6 +295,24 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         private val CALIB_ROI_PALETTE = longArrayOf(0xFF38BDF8, 0xFFF59E0B, 0xFF34D399, 0xFFF472B6, 0xFFA78BFA)
 
         /**
+         * Returns Pair(nightGain, confidenceRelaxOffset) tuned for low-light scenes.
+         * In daylight (avgLuma >= 82f) returns (1.0f, 0f) when autoNightBoost is enabled.
+         */
+        fun computeNightAdaptation(profile: SensitivityProfile, avgLuma: Float): Pair<Float, Float> {
+            if (profile.autoNightBoost) {
+                if (avgLuma >= 82f) return Pair(1.0f, 0f)
+                val gain = (1.0f + ((82f - avgLuma) / 54f) * 1.45f).coerceIn(1.0f, 2.45f)
+                val relax = if (avgLuma < 68f) {
+                    ((68f - avgLuma) / 48f * 0.18f).coerceIn(0.06f, 0.18f)
+                } else 0f
+                return Pair(gain, relax)
+            }
+            val manualGain = profile.nightBoostGain.coerceIn(1.0f, 2.5f)
+            val manualRelax = if (manualGain > 1.25f) ((manualGain - 1.0f) * 0.10f).coerceIn(0f, 0.14f) else 0f
+            return Pair(manualGain, manualRelax)
+        }
+
+        /**
          * Pure full-config + spatial place-learning calibration planner (tested on JVM & device).
          */
         fun buildFullCalibPlan(
@@ -309,7 +327,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             val avgLuma = if (lumaSamples.isNotEmpty()) lumaSamples.average().toFloat() else 128f
             val avgInferMs = if (inferMsSamples.isNotEmpty()) inferMsSamples.average().toFloat() else 38f
 
-            val recNightBoost = avgLuma < 62f
+            val recNightBoost = avgLuma < 72f
             val recNightGain = if (recNightBoost) {
                 (1.0f + ((62f - avgLuma) / 62f) * 0.9f).coerceIn(1.0f, 1.95f)
             } else {
@@ -1111,10 +1129,12 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                     feedSource = FeedSource.VIDEO_TEST,
                     selectedVideoUri = videoUri,
                     showAlignmentGuide = false,
+                    videoFrame = if (videoUri == null) null else it.videoFrame,
                     videoPlayback = VideoPlaybackState(
-                        isPlaying = true,
+                        isPlaying = videoUri != null,
                         loopEnabled = videoControls.loopEnabled.get(),
-                        speedMultiplier = videoControls.speedMultiplier.get()
+                        speedMultiplier = videoControls.speedMultiplier.get(),
+                        decoderBackend = if (videoUri == null) "No Video" else "Hardware Decoder"
                     ),
                     detections = emptyList(),
                     trackTrails = emptyList(),
@@ -1137,7 +1157,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 prev?.cancelAndJoin()
             } catch (_: Throwable) {}
-            if (!isActive || isCleared.get()) return@launch
+            if (!isActive || isCleared.get() || uri == null) return@launch
             videoRunner.streamFrames(uri, videoControls) { frame ->
                 if (!isActive || isCleared.get()) return@streamFrames
                 when (frame) {
@@ -1247,9 +1267,13 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
     private fun filterBoxesByMotionGate(
         boxes: List<DetectionBox>,
         profile: SensitivityProfile,
-        nowMs: Long
+        nowMs: Long,
+        avgLuma: Float = 128f
     ): List<DetectionBox> {
         if (nativeHandle == 0L) return boxes
+        val isNight = profile.autoNightBoost && avgLuma < 68f
+        val energyCutoff = if (isNight) 0.042f else 0.065f
+        val graceMs = if (isNight) 1100L else 800L
         return boxes.filter { b ->
             val boxEnergy = NativeCore.nativeGetBoxMotionEnergy(nativeHandle, b.x0, b.y0, b.x1, b.y1)
             if (b.category == TargetCategory.CAR && profile.ignoreStationaryCars) {
@@ -1260,10 +1284,9 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             if (!profile.motionGateEnabled) {
                 return@filter true
             }
-            if (boxEnergy >= 0.065f) {
+            if (boxEnergy >= energyCutoff) {
                 true
             } else if (b.category == TargetCategory.CAR && profile.ignoreStationaryCars) {
-                // Never carry a stationary car forward with stale track grace when core motion stops
                 false
             } else {
                 val cx = (b.x0 + b.x1) * 0.5f
@@ -1271,8 +1294,8 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                 synchronized(activeTracks) {
                     activeTracks.any { tr ->
                         tr.category == b.category &&
-                            hypot(tr.cx - cx, tr.cy - cy) < 0.14f &&
-                            (nowMs - tr.lastMotionMs <= 800L)
+                            hypot(tr.cx - cx, tr.cy - cy) < 0.15f &&
+                            (nowMs - tr.lastMotionMs <= graceMs)
                     }
                 }
             }
@@ -1342,10 +1365,11 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                     val px1 = if (useFullProbe) 1f else motion.cropX1
                     val py1 = if (useFullProbe) 1f else motion.cropY1
                     synchronized(detector.rgbInputBuffer) {
+                        val (probeGain, _) = computeNightAdaptation(profile, motion.avgLuma)
                         NativeCore.nativeExtractYuvCropToRgb(
                             yPlane.buffer, yOff, uPlane.buffer, uOff, vPlane.buffer, vOff,
                             w, h, yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
-                            rot, px0, py0, px1, py1, 1.0f,
+                            rot, px0, py0, px1, py1, probeGain,
                             detector.rgbInputBuffer, ObjectDetectorEngine.INPUT_SIZE
                         )
                         detector.snapshotRgbBufferIntoWorker()
@@ -1374,11 +1398,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                 return
             }
 
-            val nightGain = if (profile.autoNightBoost && motion.avgLuma < 65f) {
-                (1.0f + ((65f - motion.avgLuma) / 65f) * 1.05f).coerceIn(1.0f, 2.0f)
-            } else {
-                profile.nightBoostGain
-            }
+            val (nightGain, nightRelax) = computeNightAdaptation(profile, motion.avgLuma)
 
             val useFullScan = profile.enableDualScaleScan && alternateFullFrameScan
             val cx0 = if (useFullScan) 0f else motion.cropX0
@@ -1414,9 +1434,10 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             viewModelScope.launch(tfliteDispatcher) {
                 try {
                     val (roiFilteredBoxes, inferMs) = detector.detectFromWorkerBuffer(
-                        cx0, cy0, cx1, cy1, triggeredRoiId, profile, allRois = rois
+                        cx0, cy0, cx1, cy1, triggeredRoiId, profile, allRois = rois,
+                        confidenceRelaxOffset = nightRelax
                     )
-                    val gatedBoxes = filterBoxesByMotionGate(roiFilteredBoxes, profile, System.currentTimeMillis())
+                    val gatedBoxes = filterBoxesByMotionGate(roiFilteredBoxes, profile, System.currentTimeMillis(), motion.avgLuma)
                     alternateFullFrameScan = profile.enableDualScaleScan && gatedBoxes.isEmpty() && !useFullScan
                     processStage2Results(
                         boxes = gatedBoxes,
@@ -1429,7 +1450,8 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                         snapH = snapH,
                         sourceLabel = "Camera",
                         fallbackRoiId = triggeredRoiId,
-                        allowVideoClip = true
+                        allowVideoClip = true,
+                        confidenceRelaxOffset = nightRelax
                     )
                 } finally {
                     isAiRunning.set(false)
@@ -1581,11 +1603,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                 return
             }
 
-            val nightGain = if (profile.autoNightBoost && motion.avgLuma < 65f) {
-                (1.0f + ((65f - motion.avgLuma) / 65f) * 1.05f).coerceIn(1.0f, 2.0f)
-            } else {
-                profile.nightBoostGain
-            }
+            val (nightGain, nightRelax) = computeNightAdaptation(profile, motion.avgLuma)
 
             val useFullScan = profile.enableDualScaleScan && alternateFullFrameScan
             val cx0 = if (useFullScan) 0f else motion.cropX0
@@ -1607,9 +1625,10 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             viewModelScope.launch(tfliteDispatcher) {
                 try {
                     val (roiFilteredBoxes, inferMs) = detector.detectFromWorkerBuffer(
-                        cx0, cy0, cx1, cy1, triggeredRoiId, profile, allRois = rois
+                        cx0, cy0, cx1, cy1, triggeredRoiId, profile, allRois = rois,
+                        confidenceRelaxOffset = nightRelax
                     )
-                    val gatedBoxes = filterBoxesByMotionGate(roiFilteredBoxes, profile, System.currentTimeMillis())
+                    val gatedBoxes = filterBoxesByMotionGate(roiFilteredBoxes, profile, System.currentTimeMillis(), motion.avgLuma)
                     alternateFullFrameScan = profile.enableDualScaleScan && gatedBoxes.isEmpty() && !useFullScan
                     processStage2Results(
                         boxes = gatedBoxes,
@@ -1622,7 +1641,8 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                         snapH = outH,
                         sourceLabel = "Video Test",
                         fallbackRoiId = triggeredRoiId,
-                        allowVideoClip = false
+                        allowVideoClip = false,
+                        confidenceRelaxOffset = nightRelax
                     )
                 } finally {
                     isAiRunning.set(false)
@@ -1733,11 +1753,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                 return
             }
 
-            val nightGain = if (profile.autoNightBoost && motion.avgLuma < 65f) {
-                (1.0f + ((65f - motion.avgLuma) / 65f) * 1.05f).coerceIn(1.0f, 2.0f)
-            } else {
-                profile.nightBoostGain
-            }
+            val (nightGain, nightRelax) = computeNightAdaptation(profile, motion.avgLuma)
 
             val useFullScan = profile.enableDualScaleScan && alternateFullFrameScan
             val cx0 = if (useFullScan) 0f else motion.cropX0
@@ -1758,9 +1774,10 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             viewModelScope.launch(tfliteDispatcher) {
                 try {
                     val (roiFilteredBoxes, inferMs) = detector.detectFromWorkerBuffer(
-                        cx0, cy0, cx1, cy1, triggeredRoiId, profile, allRois = rois
+                        cx0, cy0, cx1, cy1, triggeredRoiId, profile, allRois = rois,
+                        confidenceRelaxOffset = nightRelax
                     )
-                    val gatedBoxes = filterBoxesByMotionGate(roiFilteredBoxes, profile, System.currentTimeMillis())
+                    val gatedBoxes = filterBoxesByMotionGate(roiFilteredBoxes, profile, System.currentTimeMillis(), motion.avgLuma)
                     alternateFullFrameScan = profile.enableDualScaleScan && gatedBoxes.isEmpty() && !useFullScan
                     processStage2Results(
                         boxes = gatedBoxes,
@@ -1773,7 +1790,8 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                         snapH = frame.height,
                         sourceLabel = "Video Test",
                         fallbackRoiId = triggeredRoiId,
-                        allowVideoClip = false
+                        allowVideoClip = false,
+                        confidenceRelaxOffset = nightRelax
                     )
                 } finally {
                     isAiRunning.set(false)
@@ -1911,7 +1929,8 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         snapH: Int,
         sourceLabel: String,
         fallbackRoiId: Int,
-        allowVideoClip: Boolean
+        allowVideoClip: Boolean,
+        confidenceRelaxOffset: Float = 0f
     ) {
         val now = System.currentTimeMillis()
         lastStage2Ms = inferMs
@@ -1941,7 +1960,8 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         // Strict secondary check: only boxes strictly passing matched Watch ROI effectiveConfidence alert & record
         val alertBoxes = trackedBoxes.filter { box ->
             val roi = rois.firstOrNull { it.id == box.roiId && it.enabled && !it.isMask }
-            val cutoff = roi?.effectiveConfidence(profile) ?: profile.confidenceThreshold
+            val baseCutoff = roi?.effectiveConfidence(profile) ?: profile.confidenceThreshold
+            val cutoff = (baseCutoff - confidenceRelaxOffset.coerceIn(0f, 0.20f)).coerceAtLeast(0.28f)
             box.confidence >= cutoff
         }
 

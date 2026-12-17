@@ -218,4 +218,32 @@ class XnappiUnitTest {
         // Car stops at (0.18..0.34) and sits still for > 1.2s -> must lock as parked & disappear
         assertFalse(filter.evaluateCar(c2, 0.02f, 2600L, ignoreStationaryCars = true))
     }
+
+    @Test
+    fun nightAdaptationLiftsGainAndRelaxesThresholdInDarknessOnly() {
+        val profile = SensitivityProfile(autoNightBoost = true, confidenceThreshold = 0.54f)
+        val (dayGain, dayRelax) = XnappiViewModel.computeNightAdaptation(profile, avgLuma = 120f)
+        assertEquals(1.0f, dayGain, 0.001f)
+        assertEquals(0f, dayRelax, 0.001f)
+
+        val (nightGain, nightRelax) = XnappiViewModel.computeNightAdaptation(profile, avgLuma = 18f)
+        assertTrue("Expected >= 2.0x night gain at luma 18, got $nightGain", nightGain >= 2.0f)
+        assertTrue("Expected night confidence relax > 0.12, got $nightRelax", nightRelax > 0.12f)
+
+        // Low-confidence silhouette (0.40) at night passes with nightRelax, while noise (0.25) is dropped
+        val roi = RoiConfig(1, "Yard", 0.1f, 0.1f, 0.9f, 0.9f, enabled = true)
+        val candidates = listOf(
+            DetectionBox(TargetCategory.PERSON, "person", 0.40f, 0.30f, 0.30f, 0.45f, 0.75f, 15, 1),
+            DetectionBox(TargetCategory.PERSON, "person", 0.25f, 0.60f, 0.30f, 0.75f, 0.75f, 15, 1)
+        )
+        val kept = ObjectDetectorEngine.filterDetectionsByRoiAndThreshold(
+            candidates = candidates,
+            rois = listOf(roi),
+            profile = profile,
+            preferredRoiId = 1,
+            confidenceRelaxOffset = nightRelax
+        )
+        assertEquals(1, kept.size)
+        assertEquals(0.40f, kept[0].confidence, 0.001f)
+    }
 }

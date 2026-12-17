@@ -273,6 +273,7 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
                 hasCameraPerm = hasCameraPerm,
                 onRequestCameraPerm = { permLauncher.launch(arrayOf(Manifest.permission.CAMERA)) },
                 onSwitchToVideo = { viewModel.switchFeedSource(FeedSource.VIDEO_TEST) },
+                onPickVideo = { try { videoPicker.launch(arrayOf("video/*")) } catch (_: Throwable) { Toast.makeText(context, "No video picker available", Toast.LENGTH_SHORT).show() } },
                 onAttachVideoCapture = { viewModel.attachVideoCapture(it) },
                 onAnalyzeImage = { viewModel.analyzeCameraImage(it) },
                 onSelectRoi = { viewModel.selectRoi(it) },
@@ -395,6 +396,7 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
                         hasCameraPerm = hasCameraPerm,
                         onRequestCameraPerm = { permLauncher.launch(arrayOf(Manifest.permission.CAMERA)) },
                         onSwitchToVideo = { viewModel.switchFeedSource(FeedSource.VIDEO_TEST) },
+                        onPickVideo = { try { videoPicker.launch(arrayOf("video/*")) } catch (_: Throwable) { Toast.makeText(context, "No video picker available", Toast.LENGTH_SHORT).show() } },
                         onAttachVideoCapture = { viewModel.attachVideoCapture(it) },
                         onAnalyzeImage = { viewModel.analyzeCameraImage(it) },
                         onSelectRoi = { viewModel.selectRoi(it) },
@@ -718,15 +720,7 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
                                     }
                                     .padding(horizontal = 7.dp, vertical = 4.dp)
                             )
-                            Text(
-                                text = "Sim",
-                                color = TextMuted,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                modifier = Modifier
-                                    .clickable { viewModel.selectTestVideoUri(null) }
-                                    .padding(horizontal = 4.dp, vertical = 4.dp)
-                            )
+
                         }
                         HorizontalDivider(color = Hairline, thickness = 1.dp)
                     }
@@ -1006,6 +1000,7 @@ private fun ViewfinderStage(
     hasCameraPerm: Boolean,
     onRequestCameraPerm: () -> Unit,
     onSwitchToVideo: () -> Unit,
+    onPickVideo: () -> Unit,
     onAttachVideoCapture: (VideoCapture<Recorder>?) -> Unit,
     onAnalyzeImage: (androidx.camera.core.ImageProxy) -> Unit,
     onSelectRoi: (Int?) -> Unit,
@@ -1023,6 +1018,7 @@ private fun ViewfinderStage(
                     cameraTargetFps = state.cameraProfile.cameraTargetFps,
                     analysisResolution = state.cameraProfile.analysisResolution,
                     useFrontCamera = state.cameraProfile.useFrontCamera,
+                    allowLowLightSlowShutter = state.cameraProfile.autoNightBoost,
                     exposureEv = state.cameraProfile.exposureEv,
                     enableVideoCapture = state.pushSettings.saveVideoClips,
                     onAttachVideoCapture = onAttachVideoCapture,
@@ -1103,12 +1099,34 @@ private fun ViewfinderStage(
                             contentScale = ContentScale.FillBounds,
                             modifier = Modifier.fillMaxSize()
                         )
+                    } else if (state.selectedVideoUri == null) {
+                        Column(
+                            modifier = Modifier.fillMaxSize().padding(24.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(Icons.Default.Videocam, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(44.dp))
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = "Select a real MP4 video clip to test detection",
+                                color = Color(0xFFE2E8F0),
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 14.sp
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            Button(
+                                onClick = onPickVideo,
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentCyan)
+                            ) {
+                                Text("Open MP4 Video", color = Color.Black, fontWeight = FontWeight.Bold)
+                            }
+                        }
                     } else {
                         Box(
                             modifier = Modifier.fillMaxSize(),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text("Warming hardware decoder...", color = TextMuted, fontSize = 13.sp)
+                            Text("Decoding video frames...", color = TextMuted, fontSize = 13.sp)
                         }
                     }
                     RoiOverlayCanvas(
@@ -1324,6 +1342,7 @@ private fun CameraPreviewSurface(
     cameraTargetFps: Int,
     analysisResolution: AnalysisResolution,
     useFrontCamera: Boolean,
+    allowLowLightSlowShutter: Boolean,
     exposureEv: Int,
     enableVideoCapture: Boolean,
     onAttachVideoCapture: (VideoCapture<Recorder>?) -> Unit,
@@ -1358,7 +1377,7 @@ private fun CameraPreviewSurface(
         } catch (_: Throwable) {}
     }
 
-    LaunchedEffect(cameraTargetFps, analysisResolution, enableVideoCapture, useFrontCamera) {
+    LaunchedEffect(cameraTargetFps, analysisResolution, enableVideoCapture, useFrontCamera, allowLowLightSlowShutter) {
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
             val provider = future.get()
@@ -1377,7 +1396,7 @@ private fun CameraPreviewSurface(
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
 
             try {
-                val fpsRange = pickClosestFpsRange(context, cameraTargetFps, useFrontCamera)
+                val fpsRange = pickClosestFpsRange(context, cameraTargetFps, useFrontCamera, allowLowLightSlowShutter)
                 if (fpsRange != null) {
                     Camera2Interop.Extender(previewBuilder)
                         .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
@@ -1463,7 +1482,8 @@ private fun CameraPreviewSurface(
 private fun pickClosestFpsRange(
     context: android.content.Context,
     targetFps: Int,
-    useFront: Boolean
+    useFront: Boolean,
+    allowLowLightSlowShutter: Boolean
 ): Range<Int>? {
     return try {
         val mgr = context.getSystemService(android.content.Context.CAMERA_SERVICE) as? CameraManager ?: return null
@@ -1472,8 +1492,17 @@ private fun pickClosestFpsRange(
             val chars = mgr.getCameraCharacteristics(id)
             if (chars.get(CameraCharacteristics.LENS_FACING) == desiredFacing) {
                 val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: continue
-                return ranges.minByOrNull { r ->
-                    kotlin.math.abs(r.upper - targetFps) * 2 + kotlin.math.abs(r.lower - targetFps)
+                return if (allowLowLightSlowShutter && targetFps <= 30) {
+                    // Prefer variable [10..15, targetFps] so Xiaomi ISP can extend exposure at night
+                    ranges.minByOrNull { r ->
+                        val upperDiff = kotlin.math.abs(r.upper - targetFps) * 4
+                        val lowerPenalty = if (r.lower >= r.upper) 20 else kotlin.math.abs(r.lower - 12)
+                        upperDiff + lowerPenalty
+                    }
+                } else {
+                    ranges.minByOrNull { r ->
+                        kotlin.math.abs(r.upper - targetFps) * 2 + kotlin.math.abs(r.lower - targetFps)
+                    }
                 }
             }
         }
@@ -1991,15 +2020,32 @@ private fun HardwareSheet(viewModel: XnappiViewModel, state: XnappiUiState) {
                     modifier = Modifier.weight(1f)
                 )
             }
+            val (curNightGain, curNightRelax) = XnappiViewModel.computeNightAdaptation(profile, state.avgSceneLuma)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Auto Night Boost (Luma ${state.avgSceneLuma.toInt()})", fontSize = 13.sp)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Auto Night Vision (Luma ${state.avgSceneLuma.toInt()})", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    val note = if (curNightGain > 1.05f) {
+                        "Active: ${"%.1f".format(curNightGain)}x stretch · -${(curNightRelax * 100).toInt()}% night cutoff"
+                    } else {
+                        "Auto-engages contrast stretch & shadow lift in darkness"
+                    }
+                    Text(note, fontSize = 10.sp, color = if (curNightGain > 1.05f) AccentEmerald else TextMuted)
+                }
                 Switch(
                     checked = profile.autoNightBoost,
                     onCheckedChange = { v -> viewModel.updateActiveProfile { it.copy(autoNightBoost = v) } }
+                )
+            }
+            if (!profile.autoNightBoost) {
+                Text("Manual Night Gain (${"%.1f".format(profile.nightBoostGain)}x)", fontSize = 12.sp, color = AccentCyan)
+                Slider(
+                    value = profile.nightBoostGain,
+                    onValueChange = { v -> viewModel.updateActiveProfile { it.copy(nightBoostGain = v) } },
+                    valueRange = 1.0f..2.5f
                 )
             }
             Text("Dwell Time (${profile.dwellSeconds}s)", fontSize = 12.sp)

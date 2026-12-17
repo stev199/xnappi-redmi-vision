@@ -64,7 +64,8 @@ class ObjectDetectorEngine(private val context: Context) {
             profile: SensitivityProfile,
             preferredRoiId: Int = -1,
             overrideConfidence: Float? = null,
-            discoveryProbeMode: Boolean = false
+            discoveryProbeMode: Boolean = false,
+            confidenceRelaxOffset: Float = 0f
         ): List<DetectionBox> {
             val masks = rois.filter { it.enabled && it.isMask }
             val watchRois = rois.filter { it.enabled && !it.isMask }
@@ -102,9 +103,14 @@ class ObjectDetectorEngine(private val context: Context) {
                 }
 
                 // 3. Strictly enforce confidence threshold (zero tolerance for sub-threshold alerts)
-                val cutoff = overrideConfidence
+                val baseCutoff = overrideConfidence
                     ?: matchingWatch?.effectiveConfidence(profile)
                     ?: profile.confidenceThreshold
+                val cutoff = if (overrideConfidence != null) {
+                    baseCutoff
+                } else {
+                    (baseCutoff - confidenceRelaxOffset.coerceIn(0f, 0.20f)).coerceAtLeast(0.28f)
+                }
                 if (score < cutoff) continue
 
                 // 4. Enforce category permission
@@ -365,7 +371,8 @@ class ObjectDetectorEngine(private val context: Context) {
         profile: SensitivityProfile,
         allRois: List<RoiConfig> = emptyList(),
         overrideConfidence: Float? = null,
-        discoveryProbeMode: Boolean = false
+        discoveryProbeMode: Boolean = false,
+        confidenceRelaxOffset: Float = 0f
     ): Pair<List<DetectionBox>, Float> {
         val interp = interpreter ?: return Pair(emptyList(), 0f)
         workerRgbBuffer.rewind()
@@ -431,7 +438,8 @@ class ObjectDetectorEngine(private val context: Context) {
             profile = profile,
             preferredRoiId = roiId,
             overrideConfidence = overrideConfidence,
-            discoveryProbeMode = discoveryProbeMode
+            discoveryProbeMode = discoveryProbeMode,
+            confidenceRelaxOffset = confidenceRelaxOffset
         )
         return Pair(finalBoxes, elapsedMs)
     }
