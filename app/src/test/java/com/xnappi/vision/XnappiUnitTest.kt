@@ -246,4 +246,23 @@ class XnappiUnitTest {
         assertEquals(1, kept.size)
         assertEquals(0.40f, kept[0].confidence, 0.001f)
     }
+
+    @Test
+    fun labelMapperHandlesBothZeroIndexedEfficientDetAndOneIndexedCocoSsd() {
+        val effdetLabels = listOf("person", "bicycle", "car", "motorcycle")
+        assertEquals("person", ObjectDetectorEngine.mapClassIndexToLabel(0, effdetLabels))
+        assertEquals("car", ObjectDetectorEngine.mapClassIndexToLabel(2, effdetLabels))
+
+        val cocoLabels = listOf("???", "person", "bicycle", "car", "motorcycle")
+        assertEquals("person", ObjectDetectorEngine.mapClassIndexToLabel(0, cocoLabels))
+        assertEquals("car", ObjectDetectorEngine.mapClassIndexToLabel(2, cocoLabels))
+
+        // Dim backlit night frame (~55 avg luma due to streetlamp glare) still activates boost + relax
+        val (backlitGain, backlitRelax) = XnappiViewModel.computeNightAdaptation(
+            SensitivityProfile(autoNightBoost = true, confidenceThreshold = 0.54f),
+            avgLuma = 55f
+        )
+        assertTrue("Backlit night scene must stay boosted: gain=$backlitGain", backlitGain >= 1.85f)
+        assertTrue("Backlit night scene must relax cutoff slightly: relax=$backlitRelax", backlitRelax >= 0.06f)
+    }
 }

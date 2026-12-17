@@ -1,7 +1,9 @@
 package com.xnappi.vision.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.hardware.display.DisplayManager
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.hardware.camera2.CameraCharacteristics
@@ -12,6 +14,7 @@ import android.os.Build
 import android.provider.DocumentsContract
 import android.util.Range
 import android.util.Size
+import android.view.Surface
 import android.view.ViewGroup
 import android.widget.MediaController
 import android.widget.Toast
@@ -25,6 +28,7 @@ import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -46,6 +50,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -99,6 +104,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -260,20 +267,35 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(StudioBg)
             .safeDrawingPadding()
     ) {
+        val isLandscape = maxWidth > maxHeight * 1.15f
+        val tel = state.telemetry
+        val chip = state.chipsetInfo
+        val sel = state.selectedRoi
+        val editingCustomRoi = sel != null && !sel.isMask && !sel.useGlobalConfig
+        val prof = state.activeProfile
+
+        val launchVideoPicker = {
+            try {
+                videoPicker.launch(arrayOf("video/*"))
+            } catch (_: Throwable) {
+                Toast.makeText(context, "No video picker available", Toast.LENGTH_SHORT).show()
+            }
+        }
+
         if (state.hideAllUi) {
-            // Pure Edge-to-Edge Surveillance Viewfinder (detection boxes only)
+            // Pure Edge-to-Edge Surveillance Viewfinder (detection boxes only, works portrait & landscape)
             ViewfinderStage(
                 state = state,
                 hasCameraPerm = hasCameraPerm,
                 onRequestCameraPerm = { permLauncher.launch(arrayOf(Manifest.permission.CAMERA)) },
                 onSwitchToVideo = { viewModel.switchFeedSource(FeedSource.VIDEO_TEST) },
-                onPickVideo = { try { videoPicker.launch(arrayOf("video/*")) } catch (_: Throwable) { Toast.makeText(context, "No video picker available", Toast.LENGTH_SHORT).show() } },
+                onPickVideo = launchVideoPicker,
                 onAttachVideoCapture = { viewModel.attachVideoCapture(it) },
                 onAnalyzeImage = { viewModel.analyzeCameraImage(it) },
                 onSelectRoi = { viewModel.selectRoi(it) },
@@ -300,10 +322,412 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
                     modifier = Modifier.size(19.dp)
                 )
             }
+        } else if (isLandscape) {
+            // HORIZONTAL / LANDSCAPE STUDIO LAYOUT: Compact Left Rail + Full-Height Center Viewfinder + Right Control Rail
+            Row(modifier = Modifier.fillMaxSize()) {
+                // LEFT TOOL RAIL
+                Column(
+                    modifier = Modifier
+                        .width(58.dp)
+                        .fillMaxHeight()
+                        .background(DeckBg)
+                        .verticalScroll(rememberScrollState())
+                        .padding(vertical = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        state.isRecordingClip -> AccentRed
+                                        state.isArmed -> AccentEmerald
+                                        else -> Color(0xFF475569)
+                                    }
+                                )
+                        )
+                        Text(
+                            text = "CamShield",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 9.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Clip,
+                            modifier = Modifier.testTag("app_title")
+                        )
+                    }
+
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (state.feedSource == FeedSource.CAMERA) {
+                            HeaderIconBtn(
+                                icon = Icons.Default.Cameraswitch,
+                                contentDescription = "Switch Front/Rear Camera",
+                                tint = if (state.cameraProfile.useFrontCamera) AccentCyan else Color(0xFFE2E8F0),
+                                highlighted = state.cameraProfile.useFrontCamera,
+                                modifier = Modifier.testTag("btn_flip_camera"),
+                                onClick = { viewModel.toggleFrontCamera() }
+                            )
+                            if (!state.cameraProfile.useFrontCamera) {
+                                HeaderIconBtn(
+                                    icon = if (state.torchEnabled) Icons.Default.FlashlightOn else Icons.Default.FlashlightOff,
+                                    contentDescription = "Torch",
+                                    tint = if (state.torchEnabled) AccentAmber else Color(0xFFE2E8F0),
+                                    highlighted = state.torchEnabled,
+                                    onClick = { viewModel.toggleTorch() }
+                                )
+                            }
+                        }
+                        HeaderIconBtn(
+                            icon = if (state.feedSource == FeedSource.CAMERA) Icons.Default.Videocam else Icons.Default.CameraAlt,
+                            contentDescription = "Switch Source",
+                            tint = AccentCyan,
+                            highlighted = state.feedSource == FeedSource.VIDEO_TEST,
+                            modifier = Modifier.testTag("btn_switch_source"),
+                            onClick = {
+                                val next = if (state.feedSource == FeedSource.CAMERA) FeedSource.VIDEO_TEST else FeedSource.CAMERA
+                                viewModel.switchFeedSource(next)
+                            }
+                        )
+                        HeaderIconBtn(
+                            icon = Icons.Default.VisibilityOff,
+                            contentDescription = "Hide UI",
+                            tint = Color(0xFFE2E8F0),
+                            highlighted = false,
+                            modifier = Modifier.testTag("btn_toggle_ui"),
+                            onClick = { viewModel.toggleHideAllUi() }
+                        )
+                    }
+                }
+
+                VerticalDivider(color = Hairline, thickness = 1.dp)
+
+                // CENTER FULL-HEIGHT VIEWFINDER STAGE
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .background(Color.Black)
+                ) {
+                    ViewfinderStage(
+                        state = state,
+                        hasCameraPerm = hasCameraPerm,
+                        onRequestCameraPerm = { permLauncher.launch(arrayOf(Manifest.permission.CAMERA)) },
+                        onSwitchToVideo = { viewModel.switchFeedSource(FeedSource.VIDEO_TEST) },
+                        onPickVideo = launchVideoPicker,
+                        onAttachVideoCapture = { viewModel.attachVideoCapture(it) },
+                        onAnalyzeImage = { viewModel.analyzeCameraImage(it) },
+                        onSelectRoi = { viewModel.selectRoi(it) },
+                        onAddRoi = { x0, y0, x1, y1 -> viewModel.addRoi(x0, y0, x1, y1) },
+                        onUpdateRoi = { id, x0, y0, x1, y1 -> viewModel.updateRoiGeometry(id, x0, y0, x1, y1) },
+                        onUpdateTripwire = { x0, y0, x1, y1 -> viewModel.updateTripwireEndpoints(x0, y0, x1, y1) },
+                        modifier = Modifier.fillMaxSize()
+                    )
+
+                    // Top Corner HUD inside Landscape Viewfinder
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(HudScrim)
+                                    .clickable { activeSheet = ActiveSheet.HARDWARE }
+                                    .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    .testTag("telemetry_bar")
+                            ) {
+                                Text(
+                                    text = "${state.fps.toInt()}/${state.processingFps.toInt()}fps · ${chip?.activeDelegate?.label ?: "CPU"} ${"%.0f".format(state.inferenceMs)}ms · ${"%.0f".format(tel.batteryTempC)}°C",
+                                    color = Color(0xFFE2E8F0),
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "P${state.personCount}  C${state.carCount}  A${state.animalCount}",
+                                color = if (state.personCount + state.carCount + state.animalCount > 0) AccentEmerald else Color(0xFFE2E8F0),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(HudScrim)
+                                    .padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
+
+                        ContextRibbonBanner(
+                            state = state,
+                            onCancelDraw = { viewModel.toggleDrawRoiMode() },
+                            onApplyToCam = { viewModel.transferVideoCalibrationToCamera(switchToLiveCamera = true) },
+                            onDismissGuide = { viewModel.dismissAlignmentGuide() }
+                        )
+                    }
+
+                    // Bottom Video Transport Overlay in Landscape so Video Fills Screen
+                    if (state.feedSource == FeedSource.VIDEO_TEST) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xCC0A0E16))
+                                .border(1.dp, Color(0x28FFFFFF), RoundedCornerShape(10.dp))
+                        ) {
+                            VideoTransportBar(
+                                vp = state.videoPlayback,
+                                onTogglePlay = { viewModel.toggleVideoPlayPause() },
+                                onStep = { viewModel.stepVideoFrame() },
+                                onToggleLoop = { viewModel.toggleVideoLoop() },
+                                onSetSpeed = { viewModel.setVideoSpeed(it) },
+                                onSeek = { viewModel.seekVideoTo(it) },
+                                onPickVideo = launchVideoPicker
+                            )
+                        }
+                    } else if (state.tripwire.enabled) {
+                        Text(
+                            text = "Tripwire ${state.tripwire.crossingCount}",
+                            color = AccentAmber,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(10.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(HudScrim)
+                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+
+                VerticalDivider(color = Hairline, thickness = 1.dp)
+
+                // RIGHT CONTROL RAIL
+                Column(
+                    modifier = Modifier
+                        .width(248.dp)
+                        .fillMaxHeight()
+                        .background(DeckBg)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Button(
+                                onClick = { viewModel.toggleArmed() },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (state.isArmed) AccentEmerald else Color(0xFF263143)
+                                ),
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(36.dp)
+                                    .testTag("btn_arm")
+                            ) {
+                                Icon(
+                                    Icons.Default.Shield,
+                                    contentDescription = null,
+                                    tint = if (state.isArmed) Color.Black else Color.White,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = if (state.isArmed) "Armed" else "Paused",
+                                    color = if (state.isArmed) Color.Black else Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .border(
+                                        width = 2.5.dp,
+                                        color = if (state.isRecordingClip) AccentRed else Color.White,
+                                        shape = CircleShape
+                                    )
+                                    .clickable { viewModel.captureManualSnapshot() },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(CircleShape)
+                                        .background(if (state.isRecordingClip) AccentRed else Color.White)
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            DeckActionButton(
+                                icon = Icons.Default.Add,
+                                label = "Zone",
+                                active = state.drawRoiMode,
+                                accent = AccentCyan,
+                                onClick = { viewModel.toggleDrawRoiMode() }
+                            )
+                            DeckActionButton(
+                                icon = Icons.Default.AutoFixHigh,
+                                label = "Auto",
+                                active = state.isCalibrating,
+                                accent = AccentAmber,
+                                modifier = Modifier.testTag("btn_auto_calib"),
+                                onClick = { viewModel.startAutoCalibration() }
+                            )
+                            DeckActionButton(
+                                icon = Icons.Default.Whatshot,
+                                label = "Heat",
+                                active = state.heatmapEnabled,
+                                accent = AccentEmerald,
+                                onClick = { viewModel.toggleHeatmap() }
+                            )
+                        }
+
+                        HorizontalDivider(color = Hairline, thickness = 1.dp)
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TargetMiniToggle("P", prof.detectPerson, AccentEmerald) {
+                                    viewModel.updateActiveProfile { it.copy(detectPerson = !it.detectPerson) }
+                                }
+                                TargetMiniToggle("C", prof.detectCar, AccentCyan) {
+                                    viewModel.updateActiveProfile { it.copy(detectCar = !it.detectCar) }
+                                }
+                                TargetMiniToggle("A", prof.detectAnimal, AccentAmber) {
+                                    viewModel.updateActiveProfile { it.copy(detectAnimal = !it.detectAnimal) }
+                                }
+                            }
+                            val modeLabel = if (quickSliderMode == QuickSliderMode.CONFIDENCE) {
+                                val c = if (editingCustomRoi) sel!!.confidenceThreshold else prof.confidenceThreshold
+                                "${if (editingCustomRoi) "Zone" else "Conf"} ${(c * 100).toInt()}%"
+                            } else {
+                                val s = if (editingCustomRoi) sel!!.sensitivity else prof.sensitivity
+                                "${if (editingCustomRoi) "Zone" else "Sens"} $s%"
+                            }
+                            Text(
+                                text = modeLabel,
+                                color = if (quickSliderMode == QuickSliderMode.CONFIDENCE) AccentCyan else AccentAmber,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xFF172030))
+                                    .clickable {
+                                        quickSliderMode = if (quickSliderMode == QuickSliderMode.CONFIDENCE) {
+                                            QuickSliderMode.SENSITIVITY
+                                        } else {
+                                            QuickSliderMode.CONFIDENCE
+                                        }
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+
+                        if (quickSliderMode == QuickSliderMode.CONFIDENCE) {
+                            val curConf = if (editingCustomRoi) sel!!.confidenceThreshold else prof.confidenceThreshold
+                            Slider(
+                                value = curConf,
+                                onValueChange = { v ->
+                                    val clamped = v.coerceIn(0.25f, 0.90f)
+                                    if (editingCustomRoi) {
+                                        viewModel.updateRoiConfig(sel!!.id) { it.copy(confidenceThreshold = clamped) }
+                                    } else {
+                                        viewModel.updateActiveProfile { it.copy(confidenceThreshold = clamped, calibratedFrom = "Manual") }
+                                    }
+                                },
+                                valueRange = 0.25f..0.90f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = AccentCyan,
+                                    activeTrackColor = AccentCyan,
+                                    inactiveTrackColor = Color(0xFF1E293B)
+                                ),
+                                modifier = Modifier.fillMaxWidth().height(24.dp)
+                            )
+                        } else {
+                            val curSens = (if (editingCustomRoi) sel!!.sensitivity else prof.sensitivity).toFloat()
+                            Slider(
+                                value = curSens,
+                                onValueChange = { v ->
+                                    val clamped = v.toInt().coerceIn(1, 100)
+                                    if (editingCustomRoi) {
+                                        viewModel.updateRoiConfig(sel!!.id) { it.copy(sensitivity = clamped) }
+                                    } else {
+                                        viewModel.updateActiveProfile { it.copy(sensitivity = clamped, calibratedFrom = "Manual") }
+                                    }
+                                },
+                                valueRange = 1f..100f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = AccentAmber,
+                                    activeTrackColor = AccentAmber,
+                                    inactiveTrackColor = Color(0xFF1E293B)
+                                ),
+                                modifier = Modifier.fillMaxWidth().height(24.dp)
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = Hairline, thickness = 1.dp)
+
+                    StudioBottomNavBar(
+                        activeSheet = activeSheet,
+                        watchZoneCount = state.rois.count { it.enabled && !it.isMask },
+                        eventsCount = state.events.size,
+                        onSelectSheet = { activeSheet = it }
+                    )
+                }
+            }
         } else {
-            // Structured 3-Zone Studio Layout: Top Bar + Unobstructed Viewfinder + Bottom Deck
+            // PORTRAIT 3-ZONE STUDIO LAYOUT: Top Bar + Unobstructed Viewfinder + Bottom Deck
             Column(modifier = Modifier.fillMaxSize()) {
-                // ZONE 1: Slim Top Hardware Console (no text wrapping, generous spacing)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -384,7 +808,6 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
                 }
                 HorizontalDivider(color = Hairline, thickness = 1.dp)
 
-                // ZONE 2: Unobstructed Camera / Video Viewfinder Stage
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -396,7 +819,7 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
                         hasCameraPerm = hasCameraPerm,
                         onRequestCameraPerm = { permLauncher.launch(arrayOf(Manifest.permission.CAMERA)) },
                         onSwitchToVideo = { viewModel.switchFeedSource(FeedSource.VIDEO_TEST) },
-                        onPickVideo = { try { videoPicker.launch(arrayOf("video/*")) } catch (_: Throwable) { Toast.makeText(context, "No video picker available", Toast.LENGTH_SHORT).show() } },
+                        onPickVideo = launchVideoPicker,
                         onAttachVideoCapture = { viewModel.attachVideoCapture(it) },
                         onAnalyzeImage = { viewModel.analyzeCameraImage(it) },
                         onSelectRoi = { viewModel.selectRoi(it) },
@@ -406,9 +829,6 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
                         modifier = Modifier.fillMaxSize()
                     )
 
-                    // Minimal Corner HUD inside Viewfinder
-                    val tel = state.telemetry
-                    val chip = state.chipsetInfo
                     Column(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
@@ -421,7 +841,6 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            // Tappable Telemetry Marker (opens Engine/Benchmark sheet)
                             Box(
                                 modifier = Modifier
                                     .weight(1f, fill = false)
@@ -444,7 +863,6 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
 
                             Spacer(Modifier.width(8.dp))
 
-                            // Clean Feed Mode Switcher (Camera <-> Test Video)
                             Row(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
@@ -480,141 +898,20 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
                             }
                         }
 
-                        // Contextual single-strip ribbons (only visible when active)
-                        when {
-                            state.drawRoiMode -> {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(Color(0xD90A1B2A))
-                                        .border(1.dp, AccentCyan.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
-                                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        "Drag across preview to draw a Watch Zone",
-                                        color = AccentCyan,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Text(
-                                        "Cancel",
-                                        color = Color.White,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.clickable { viewModel.toggleDrawRoiMode() }
-                                    )
-                                }
-                            }
-                            state.isCalibrating -> {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(Color(0xE01A150B))
-                                        .border(1.dp, AccentAmber.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
-                                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Text(
-                                            "Auto-Calibrating · ${(state.calibrationProgress * 100).toInt()}%",
-                                            color = Color(0xFFFDE68A),
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                        Text(
-                                            state.calibrationStatusNote.ifBlank { "Sampling..." },
-                                            color = AccentAmber,
-                                            fontSize = 10.sp
-                                        )
-                                    }
-                                    Spacer(Modifier.height(5.dp))
-                                    LinearProgressIndicator(
-                                        progress = { state.calibrationProgress },
-                                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
-                                        color = AccentAmber,
-                                        trackColor = Color(0xFF334155)
-                                    )
-                                }
-                            }
-                            state.showTransferReady && state.feedSource == FeedSource.VIDEO_TEST -> {
-                                val cal = state.lastCalibResult
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(Color(0xE006231A))
-                                        .border(1.dp, AccentEmerald.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
-                                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "Calibrated ${cal?.learnedZonesCount ?: 0} zone(s) · S${cal?.recommendedSensitivity ?: 74}%",
-                                        color = Color(0xFFA7F3D0),
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.weight(1f),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Button(
-                                        onClick = { viewModel.transferVideoCalibrationToCamera(switchToLiveCamera = true) },
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                        colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald),
-                                        modifier = Modifier.height(28.dp)
-                                    ) {
-                                        Text("Apply -> Cam", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                    }
-                                }
-                            }
-                            state.showAlignmentGuide && state.feedSource == FeedSource.CAMERA -> {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(HudScrim)
-                                        .border(1.dp, AccentEmerald.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
-                                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        "Align camera frame with learned zones",
-                                        color = Color(0xFFD1FAE5),
-                                        fontSize = 11.sp
-                                    )
-                                    Text(
-                                        "Done",
-                                        color = AccentEmerald,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.clickable { viewModel.dismissAlignmentGuide() }
-                                    )
-                                }
-                            }
-                        }
+                        ContextRibbonBanner(
+                            state = state,
+                            onCancelDraw = { viewModel.toggleDrawRoiMode() },
+                            onApplyToCam = { viewModel.transferVideoCalibrationToCamera(switchToLiveCamera = true) },
+                            onDismissGuide = { viewModel.dismissAlignmentGuide() }
+                        )
                     }
 
-                    // Bottom-left Camera Facing / Zoom indicator badge (quiet, unobtrusive)
-                    if (state.feedSource == FeedSource.CAMERA) {
-                        val badgeText = buildString {
-                            append(if (state.cameraProfile.useFrontCamera) "FRONT" else "REAR")
-                            if (state.digitalZoomRatio > 1.05f) {
-                                append(" · ${"%.1f".format(state.digitalZoomRatio)}x")
-                            }
-                        }
+                    if (state.tripwire.enabled) {
                         Text(
-                            text = badgeText,
-                            color = if (state.cameraProfile.useFrontCamera) AccentCyan else Color(0xFFCBD5E1),
-                            fontFamily = FontFamily.Monospace,
+                            text = "Tripwire ${state.tripwire.crossingCount}",
+                            color = AccentAmber,
                             fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontWeight = FontWeight.Bold,
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
                                 .padding(10.dp)
@@ -627,108 +924,24 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
 
                 HorizontalDivider(color = Hairline, thickness = 1.dp)
 
-                // ZONE 3: Clean Dedicated Control Studio (Outside the video preview)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(DeckBg)
                 ) {
-                    // Optional Video Transport Strip when testing video
                     if (state.feedSource == FeedSource.VIDEO_TEST) {
-                        val vp = state.videoPlayback
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(Color(0xFF0E131D))
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            IconButton(
-                                onClick = { viewModel.toggleVideoPlayPause() },
-                                modifier = Modifier.size(30.dp).testTag("btn_video_play_pause")
-                            ) {
-                                Icon(
-                                    imageVector = if (vp.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                    contentDescription = "Play/Pause",
-                                    tint = AccentCyan,
-                                    modifier = Modifier.size(19.dp)
-                                )
-                            }
-                            IconButton(
-                                onClick = { viewModel.stepVideoFrame() },
-                                modifier = Modifier.size(26.dp)
-                            ) {
-                                Icon(Icons.Default.SkipNext, contentDescription = "Step", tint = Color.White, modifier = Modifier.size(16.dp))
-                            }
-                            IconButton(
-                                onClick = { viewModel.toggleVideoLoop() },
-                                modifier = Modifier.size(26.dp)
-                            ) {
-                                Icon(
-                                    Icons.Default.Loop,
-                                    contentDescription = "Loop",
-                                    tint = if (vp.loopEnabled) AccentEmerald else Color(0xFF64748B),
-                                    modifier = Modifier.size(15.dp)
-                                )
-                            }
-                            Text(
-                                text = "${vp.speedMultiplier}x",
-                                color = AccentAmber,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .clickable {
-                                        val nextSpd = when {
-                                            vp.speedMultiplier < 0.8f -> 1.0f
-                                            vp.speedMultiplier < 1.3f -> 1.5f
-                                            vp.speedMultiplier < 1.8f -> 2.0f
-                                            else -> 0.5f
-                                        }
-                                        viewModel.setVideoSpeed(nextSpd)
-                                    }
-                                    .padding(horizontal = 5.dp, vertical = 2.dp)
-                            )
-                            Slider(
-                                value = vp.positionMs.toFloat().coerceIn(0f, vp.durationMs.coerceAtLeast(100L).toFloat()),
-                                onValueChange = { viewModel.seekVideoTo(it.toLong()) },
-                                valueRange = 0f..vp.durationMs.coerceAtLeast(100L).toFloat(),
-                                colors = SliderDefaults.colors(
-                                    thumbColor = AccentCyan,
-                                    activeTrackColor = AccentCyan,
-                                    inactiveTrackColor = Color(0xFF1E293B)
-                                ),
-                                modifier = Modifier.weight(1f).height(24.dp)
-                            )
-                            Text(
-                                text = "MP4",
-                                color = AccentCyan,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(Color(0xFF172030))
-                                    .clickable {
-                                        try {
-                                            videoPicker.launch(arrayOf("video/*"))
-                                        } catch (_: Throwable) {
-                                            Toast.makeText(context, "No video picker available", Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                    .padding(horizontal = 7.dp, vertical = 4.dp)
-                            )
-
-                        }
+                        VideoTransportBar(
+                            vp = state.videoPlayback,
+                            onTogglePlay = { viewModel.toggleVideoPlayPause() },
+                            onStep = { viewModel.stepVideoFrame() },
+                            onToggleLoop = { viewModel.toggleVideoLoop() },
+                            onSetSpeed = { viewModel.setVideoSpeed(it) },
+                            onSeek = { viewModel.seekVideoTo(it) },
+                            onPickVideo = launchVideoPicker
+                        )
                         HorizontalDivider(color = Hairline, thickness = 1.dp)
                     }
 
-                    // Strip 1: Target Classes & Threshold Fine-Tune Bar
-                    val sel = state.selectedRoi
-                    val editingCustomRoi = sel != null && !sel.isMask && !sel.useGlobalConfig
-                    val prof = state.activeProfile
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -817,7 +1030,6 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
                         }
                     }
 
-                    // Strip 2: Balanced Camera Shutter Deck (5 symmetrical actions, zero overflow)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -825,7 +1037,6 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        // 1. Arm / Pause Shield
                         Button(
                             onClick = { viewModel.toggleArmed() },
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
@@ -855,7 +1066,6 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
                             )
                         }
 
-                        // 2. Add ROI Zone
                         DeckActionButton(
                             icon = Icons.Default.Add,
                             label = "Zone",
@@ -864,7 +1074,6 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
                             onClick = { viewModel.toggleDrawRoiMode() }
                         )
 
-                        // 3. Large Tactile Center Shutter Button (Snap Photo)
                         Box(
                             modifier = Modifier
                                 .size(54.dp)
@@ -885,7 +1094,6 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
                             )
                         }
 
-                        // 4. Auto Calibrate Scene
                         DeckActionButton(
                             icon = Icons.Default.AutoFixHigh,
                             label = "Auto",
@@ -895,7 +1103,6 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
                             onClick = { viewModel.startAutoCalibration() }
                         )
 
-                        // 5. Movement Heatmap Toggle
                         DeckActionButton(
                             icon = Icons.Default.Whatshot,
                             label = "Heat",
@@ -907,45 +1114,12 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
 
                     HorizontalDivider(color = Hairline, thickness = 1.dp)
 
-                    // Strip 3: Equal-Width 4-Tab Studio Bottom Bar (Zero Wrapping Guaranteed)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(StudioBg)
-                            .padding(vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        StudioNavTab(
-                            icon = Icons.Default.Tune,
-                            label = "Zones",
-                            selected = activeSheet == ActiveSheet.ROIS,
-                            badgeCount = state.rois.count { it.enabled && !it.isMask },
-                            modifier = Modifier.weight(1f).testTag("btn_sheet_rois"),
-                            onClick = { activeSheet = ActiveSheet.ROIS }
-                        )
-                        StudioNavTab(
-                            icon = Icons.Default.Memory,
-                            label = "Engine",
-                            selected = activeSheet == ActiveSheet.HARDWARE,
-                            modifier = Modifier.weight(1f).testTag("btn_sheet_hardware"),
-                            onClick = { activeSheet = ActiveSheet.HARDWARE }
-                        )
-                        StudioNavTab(
-                            icon = Icons.Default.Notifications,
-                            label = "Alerts",
-                            selected = activeSheet == ActiveSheet.PUSH,
-                            modifier = Modifier.weight(1f),
-                            onClick = { activeSheet = ActiveSheet.PUSH }
-                        )
-                        StudioNavTab(
-                            icon = Icons.Default.PhotoLibrary,
-                            label = "Media",
-                            selected = activeSheet == ActiveSheet.EVENTS,
-                            badgeCount = state.events.size,
-                            modifier = Modifier.weight(1f),
-                            onClick = { activeSheet = ActiveSheet.EVENTS }
-                        )
-                    }
+                    StudioBottomNavBar(
+                        activeSheet = activeSheet,
+                        watchZoneCount = state.rois.count { it.enabled && !it.isMask },
+                        eventsCount = state.events.size,
+                        onSelectSheet = { activeSheet = it }
+                    )
                 }
             }
         }
@@ -953,6 +1127,7 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
         if (activeSheet != ActiveSheet.NONE) {
             ModalBottomSheet(
                 onDismissRequest = { activeSheet = ActiveSheet.NONE },
+                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
                 containerColor = DeckBg,
                 contentColor = Color.White
             ) {
@@ -991,6 +1166,271 @@ fun XnappiScreen(viewModel: XnappiViewModel) {
                 onDismiss = { inspectedEvent = null }
             )
         }
+    }
+}
+
+@Composable
+private fun ContextRibbonBanner(
+    state: com.xnappi.vision.ui.XnappiUiState,
+    onCancelDraw: () -> Unit,
+    onApplyToCam: () -> Unit,
+    onDismissGuide: () -> Unit
+) {
+    when {
+        state.drawRoiMode -> {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xD90A1B2A))
+                    .border(1.dp, AccentCyan.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Drag across preview to draw a Watch Zone",
+                    color = AccentCyan,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    "Cancel",
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable(onClick = onCancelDraw)
+                )
+            }
+        }
+        state.isCalibrating -> {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xE01A150B))
+                    .border(1.dp, AccentAmber.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        "Auto-Calibrating · ${(state.calibrationProgress * 100).toInt()}%",
+                        color = Color(0xFFFDE68A),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        state.calibrationStatusNote.ifBlank { "Sampling..." },
+                        color = AccentAmber,
+                        fontSize = 10.sp
+                    )
+                }
+                Spacer(Modifier.height(5.dp))
+                LinearProgressIndicator(
+                    progress = { state.calibrationProgress },
+                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                    color = AccentAmber,
+                    trackColor = Color(0xFF334155)
+                )
+            }
+        }
+        state.showTransferReady && state.feedSource == FeedSource.VIDEO_TEST -> {
+            val cal = state.lastCalibResult
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xE006231A))
+                    .border(1.dp, AccentEmerald.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Calibrated ${cal?.learnedZonesCount ?: 0} zone(s) · S${cal?.recommendedSensitivity ?: 74}%",
+                    color = Color(0xFFA7F3D0),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Button(
+                    onClick = onApplyToCam,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald),
+                    modifier = Modifier.height(28.dp)
+                ) {
+                    Text("Apply -> Cam", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+        state.showAlignmentGuide && state.feedSource == FeedSource.CAMERA -> {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(HudScrim)
+                    .border(1.dp, AccentEmerald.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Align camera frame with learned zones",
+                    color = Color(0xFFD1FAE5),
+                    fontSize = 11.sp
+                )
+                Text(
+                    "Done",
+                    color = AccentEmerald,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable(onClick = onDismissGuide)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoTransportBar(
+    vp: com.xnappi.vision.model.VideoPlaybackState,
+    onTogglePlay: () -> Unit,
+    onStep: () -> Unit,
+    onToggleLoop: () -> Unit,
+    onSetSpeed: (Float) -> Unit,
+    onSeek: (Long) -> Unit,
+    onPickVideo: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0xFF0E131D))
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        IconButton(
+            onClick = onTogglePlay,
+            modifier = Modifier.size(30.dp).testTag("btn_video_play_pause")
+        ) {
+            Icon(
+                imageVector = if (vp.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                contentDescription = "Play/Pause",
+                tint = AccentCyan,
+                modifier = Modifier.size(19.dp)
+            )
+        }
+        IconButton(
+            onClick = onStep,
+            modifier = Modifier.size(26.dp)
+        ) {
+            Icon(Icons.Default.SkipNext, contentDescription = "Step", tint = Color.White, modifier = Modifier.size(16.dp))
+        }
+        IconButton(
+            onClick = onToggleLoop,
+            modifier = Modifier.size(26.dp)
+        ) {
+            Icon(
+                Icons.Default.Loop,
+                contentDescription = "Loop",
+                tint = if (vp.loopEnabled) AccentEmerald else Color(0xFF64748B),
+                modifier = Modifier.size(15.dp)
+            )
+        }
+        Text(
+            text = "${vp.speedMultiplier}x",
+            color = AccentAmber,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable {
+                    val nextSpd = when {
+                        vp.speedMultiplier < 0.8f -> 1.0f
+                        vp.speedMultiplier < 1.3f -> 1.5f
+                        vp.speedMultiplier < 1.8f -> 2.0f
+                        else -> 0.5f
+                    }
+                    onSetSpeed(nextSpd)
+                }
+                .padding(horizontal = 5.dp, vertical = 2.dp)
+        )
+        Slider(
+            value = vp.positionMs.toFloat().coerceIn(0f, vp.durationMs.coerceAtLeast(100L).toFloat()),
+            onValueChange = { onSeek(it.toLong()) },
+            valueRange = 0f..vp.durationMs.coerceAtLeast(100L).toFloat(),
+            colors = SliderDefaults.colors(
+                thumbColor = AccentCyan,
+                activeTrackColor = AccentCyan,
+                inactiveTrackColor = Color(0xFF1E293B)
+            ),
+            modifier = Modifier.weight(1f).height(24.dp)
+        )
+        Text(
+            text = "MP4",
+            color = AccentCyan,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(Color(0xFF172030))
+                .clickable(onClick = onPickVideo)
+                .padding(horizontal = 7.dp, vertical = 4.dp)
+        )
+    }
+}
+
+@Composable
+private fun StudioBottomNavBar(
+    activeSheet: ActiveSheet,
+    watchZoneCount: Int,
+    eventsCount: Int,
+    onSelectSheet: (ActiveSheet) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(StudioBg)
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        StudioNavTab(
+            icon = Icons.Default.Tune,
+            label = "Zones",
+            selected = activeSheet == ActiveSheet.ROIS,
+            badgeCount = watchZoneCount,
+            modifier = Modifier.weight(1f).testTag("btn_sheet_rois"),
+            onClick = { onSelectSheet(ActiveSheet.ROIS) }
+        )
+        StudioNavTab(
+            icon = Icons.Default.Memory,
+            label = "Engine",
+            selected = activeSheet == ActiveSheet.HARDWARE,
+            modifier = Modifier.weight(1f).testTag("btn_sheet_hardware"),
+            onClick = { onSelectSheet(ActiveSheet.HARDWARE) }
+        )
+        StudioNavTab(
+            icon = Icons.Default.Notifications,
+            label = "Alerts",
+            selected = activeSheet == ActiveSheet.PUSH,
+            modifier = Modifier.weight(1f),
+            onClick = { onSelectSheet(ActiveSheet.PUSH) }
+        )
+        StudioNavTab(
+            icon = Icons.Default.PhotoLibrary,
+            label = "Media",
+            selected = activeSheet == ActiveSheet.EVENTS,
+            badgeCount = eventsCount,
+            modifier = Modifier.weight(1f),
+            onClick = { onSelectSheet(ActiveSheet.EVENTS) }
+        )
     }
 }
 
@@ -1360,7 +1800,27 @@ private fun CameraPreviewSurface(
     }
     var cameraRef by remember { mutableStateOf<Camera?>(null) }
     var providerRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var previewRef by remember { mutableStateOf<Preview?>(null) }
     var analysisRef by remember { mutableStateOf<ImageAnalysis?>(null) }
+    var videoCapRef by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
+
+    DisposableEffect(context) {
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                val rot = previewView.display?.rotation ?: return
+                previewRef?.targetRotation = rot
+                analysisRef?.targetRotation = rot
+                videoCapRef?.targetRotation = rot
+            }
+        }
+        dm?.registerDisplayListener(listener, null)
+        onDispose {
+            dm?.unregisterDisplayListener(listener)
+        }
+    }
 
     LaunchedEffect(digitalZoom, torchEnabled, exposureEv, useFrontCamera) {
         cameraRef?.cameraControl?.setZoomRatio(digitalZoom.coerceIn(1.0f, 4.0f))
@@ -1381,18 +1841,22 @@ private fun CameraPreviewSurface(
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
             val provider = future.get()
-            val previewBuilder = Preview.Builder()
-            val analysisBuilder = ImageAnalysis.Builder()
-                .setResolutionSelector(
-                    ResolutionSelector.Builder()
-                        .setResolutionStrategy(
-                            ResolutionStrategy(
-                                Size(analysisResolution.width, analysisResolution.height),
-                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-                            )
-                        )
-                        .build()
+            val currentRot = previewView.display?.rotation ?: Surface.ROTATION_0
+            val sharedResSelector = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                .setResolutionStrategy(
+                    ResolutionStrategy(
+                        Size(analysisResolution.width, analysisResolution.height),
+                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                    )
                 )
+                .build()
+            val previewBuilder = Preview.Builder()
+                .setResolutionSelector(sharedResSelector)
+                .setTargetRotation(currentRot)
+            val analysisBuilder = ImageAnalysis.Builder()
+                .setResolutionSelector(sharedResSelector)
+                .setTargetRotation(currentRot)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
 
             try {
@@ -1406,6 +1870,7 @@ private fun CameraPreviewSurface(
             } catch (_: Throwable) {}
 
             val preview = previewBuilder.build().also {
+                previewRef = it
                 it.setSurfaceProvider(previewView.surfaceProvider)
             }
 
@@ -1426,8 +1891,9 @@ private fun CameraPreviewSurface(
                         )
                     )
                     .build()
-                VideoCapture.withOutput(recorder).also { onAttachVideoCapture(it) }
+                VideoCapture.withOutput(recorder).also { vc -> vc.targetRotation = currentRot; videoCapRef = vc; onAttachVideoCapture(vc) }
             } else {
+                videoCapRef = null
                 onAttachVideoCapture(null)
                 null
             }

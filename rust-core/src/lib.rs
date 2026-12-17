@@ -435,9 +435,9 @@ impl MotionRoiEngine {
         let bh = (by1 - by0).max(0.05);
         let aspect = disp_aspect.clamp(0.4, 2.5);
 
-        let min_half_w = (bw * 0.72).max((bh * 0.72) / aspect).max(0.12);
+        let min_half_w = (bw * 0.78).max((bh * 0.78) / aspect).max(0.15);
         let half_w = min_half_w.min(0.5);
-        let half_h = (half_w * aspect).max(bh * 0.62).clamp(0.12, 0.5);
+        let half_h = (half_w * aspect).max(bh * 0.72).clamp(0.17, 0.5);
 
         let mut x0 = cx - half_w;
         let mut x1 = cx + half_w;
@@ -680,38 +680,79 @@ pub fn argb_to_luma(argb: &[i32]) -> Vec<u8> {
     y
 }
 
-#[inline]
-fn build_night_luma_lut(hist: &[u32; 256], sample_count: u32, gain: f32) -> [u8; 256] {
-    let mut lut = [0u8; 256];
-    let total = sample_count.max(1);
-    let low_target = ((total as f32) * 0.03) as u32;
-    let high_target = ((total as f32) * 0.97) as u32;
-    let mut acc = 0u32;
-    let mut y_low = 0usize;
-    let mut y_high = 255usize;
-    let mut found_low = false;
-    for (idx, &c) in hist.iter().enumerate() {
-        acc += c;
-        if !found_low && acc >= low_target {
-            y_low = idx;
-            found_low = true;
+const NIGHT_TILE_X: usize = 6;
+const NIGHT_TILE_Y: usize = 4;
+
+struct NightTileGrid {
+    lows: [[f32; NIGHT_TILE_X]; NIGHT_TILE_Y],
+    spans: [[f32; NIGHT_TILE_X]; NIGHT_TILE_Y],
+    gamma: f32,
+    gain: f32,
+}
+
+impl NightTileGrid {
+    fn from_samples(tile_bins: &[[[u8; 25]; NIGHT_TILE_X]; NIGHT_TILE_Y], gain: f32) -> Self {
+        let mut all_vals = Vec::with_capacity(NIGHT_TILE_X * NIGHT_TILE_Y * 25);
+        for row in tile_bins.iter() {
+            for cell in row.iter() {
+                all_vals.extend_from_slice(cell);
+            }
         }
-        if acc >= high_target {
-            y_high = idx;
-            break;
+        all_vals.sort_unstable();
+        let global_p4 = all_vals[(all_vals.len() / 25).min(all_vals.len().saturating_sub(1))] as f32;
+        let min_span = (62.0 / gain.clamp(1.0, 2.8)).clamp(22.0, 48.0);
+        let gamma = (1.0 / (1.0 + (gain - 1.0) * 1.15)).clamp(0.42, 0.90);
+
+        let mut lows = [[0.0f32; NIGHT_TILE_X]; NIGHT_TILE_Y];
+        let mut spans = [[min_span; NIGHT_TILE_X]; NIGHT_TILE_Y];
+
+        for ty in 0..NIGHT_TILE_Y {
+            for tx in 0..NIGHT_TILE_X {
+                let mut sorted = tile_bins[ty][tx];
+                sorted.sort_unstable();
+                let local_p5 = sorted[1] as f32;
+                let local_p92 = sorted[23] as f32;
+                // Anchor dark floor softly to global_p4 so dark subject interiors never hollow out,
+                // while using local_p92 ceiling so bright streetlamps in another tile never crush shadows.
+                let eff_low = local_p5 * 0.35 + global_p4 * 0.65;
+                let eff_high = local_p92.max(eff_low + min_span);
+                lows[ty][tx] = eff_low;
+                spans[ty][tx] = (eff_high - eff_low).max(16.0);
+            }
+        }
+
+        Self {
+            lows,
+            spans,
+            gamma,
+            gain,
         }
     }
-    let min_span = (64.0 / gain.clamp(1.0, 2.5)).max(24.0);
-    let span = ((y_high as f32) - (y_low as f32)).max(min_span);
-    let gamma = (1.0 / (1.0 + (gain - 1.0) * 1.15)).clamp(0.42, 0.90);
-    for i in 0..256 {
-        let norm = (((i as f32) - (y_low as f32)) / span).clamp(0.0, 1.0);
-        let stretched = norm.powf(gamma) * 255.0;
-        let linear = ((i as f32) * gain / 255.0).clamp(0.0, 1.0).powf(0.72) * 255.0;
-        let blended = (stretched * 0.68 + linear * 0.32).clamp(0.0, 255.0);
-        lut[i] = blended as u8;
+
+    #[inline]
+    fn map_luma(&self, y_clean: f32, ux: f32, uy: f32) -> f32 {
+        let fx = (ux.clamp(0.0, 1.0) * NIGHT_TILE_X as f32 - 0.5).clamp(0.0, (NIGHT_TILE_X - 1) as f32);
+        let fy = (uy.clamp(0.0, 1.0) * NIGHT_TILE_Y as f32 - 0.5).clamp(0.0, (NIGHT_TILE_Y - 1) as f32);
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(NIGHT_TILE_X - 1);
+        let y1 = (y0 + 1).min(NIGHT_TILE_Y - 1);
+        let wx = fx - x0 as f32;
+        let wy = fy - y0 as f32;
+
+        let l0 = self.lows[y0][x0] * (1.0 - wx) + self.lows[y0][x1] * wx;
+        let l1 = self.lows[y1][x0] * (1.0 - wx) + self.lows[y1][x1] * wx;
+        let eff_low = l0 * (1.0 - wy) + l1 * wy;
+
+        let s0 = self.spans[y0][x0] * (1.0 - wx) + self.spans[y0][x1] * wx;
+        let s1 = self.spans[y1][x0] * (1.0 - wx) + self.spans[y1][x1] * wx;
+        let eff_span = (s0 * (1.0 - wy) + s1 * wy).max(16.0);
+
+        let norm = ((y_clean - eff_low) / eff_span).clamp(0.0, 1.0);
+        let stretched = norm.powf(self.gamma) * 255.0;
+        let linear = ((y_clean * self.gain) / 255.0).clamp(0.0, 1.0).powf(0.68) * 255.0;
+        (stretched * 0.74 + linear * 0.26).clamp(0.0, 255.0)
     }
-    lut
 }
 
 pub fn extract_yuv420_crop_to_rgb_rotated(
@@ -742,23 +783,27 @@ pub fn extract_yuv420_crop_to_rgb_rotated(
     let gain = night_gain.clamp(1.0, 2.8);
     let apply_gain = gain > 1.05;
 
-    let night_lut: Option<[u8; 256]> = if apply_gain {
-        let mut hist = [0u32; 256];
-        let mut count = 0u32;
-        let grid = 24usize;
-        for gy in 0..grid {
-            let dy = cy0 + ((gy as f32 + 0.5) / grid as f32) * ch;
-            for gx in 0..grid {
-                let dx = cx0 + ((gx as f32 + 0.5) / grid as f32) * cw;
-                let (sxn, syn) = display_to_source_norm(dx, dy, rotation_deg);
-                let sx = ((sxn * src_w as f32) as usize).min(src_w - 1);
-                let sy = ((syn * src_h as f32) as usize).min(src_h - 1);
-                let y_raw = *y_buf.get(sy * y_stride + sx).unwrap_or(&0) as usize;
-                hist[y_raw] += 1;
-                count += 1;
+    let tile_grid: Option<NightTileGrid> = if apply_gain {
+        let mut tile_bins = [[[0u8; 25]; NIGHT_TILE_X]; NIGHT_TILE_Y];
+        for t_y in 0..NIGHT_TILE_Y {
+            for t_x in 0..NIGHT_TILE_X {
+                let mut k = 0usize;
+                for sy_i in 0..5 {
+                    let uy = (t_y as f32 + (sy_i as f32 + 0.5) / 5.0) / NIGHT_TILE_Y as f32;
+                    let dy = cy0 + uy * ch;
+                    for sx_i in 0..5 {
+                        let ux = (t_x as f32 + (sx_i as f32 + 0.5) / 5.0) / NIGHT_TILE_X as f32;
+                        let dx = cx0 + ux * cw;
+                        let (sxn, syn) = display_to_source_norm(dx, dy, rotation_deg);
+                        let sx = ((sxn * src_w as f32) as usize).min(src_w - 1);
+                        let sy = ((syn * src_h as f32) as usize).min(src_h - 1);
+                        tile_bins[t_y][t_x][k] = *y_buf.get(sy * y_stride + sx).unwrap_or(&0);
+                        k += 1;
+                    }
+                }
             }
         }
-        Some(build_night_luma_lut(&hist, count, gain))
+        Some(NightTileGrid::from_samples(&tile_bins, gain))
     } else {
         None
     };
@@ -770,9 +815,11 @@ pub fn extract_yuv420_crop_to_rgb_rotated(
     };
 
     for ty in 0..target_size {
-        let dy = cy0 + ((ty as f32 + 0.5) / target_size as f32) * ch;
+        let uy = (ty as f32 + 0.5) / target_size as f32;
+        let dy = cy0 + uy * ch;
         for tx in 0..target_size {
-            let dx = cx0 + ((tx as f32 + 0.5) / target_size as f32) * cw;
+            let ux = (tx as f32 + 0.5) / target_size as f32;
+            let dx = cx0 + ux * cw;
             let (sxn, syn) = display_to_source_norm(dx, dy, rotation_deg);
             let sx = ((sxn * src_w as f32) as usize).min(src_w - 1);
             let sy = ((syn * src_h as f32) as usize).min(src_h - 1);
@@ -786,8 +833,8 @@ pub fn extract_yuv420_crop_to_rgb_rotated(
             } else {
                 y_raw
             };
-            let y_val = if let Some(ref lut) = night_lut {
-                lut[y_clean] as i32
+            let y_val = if let Some(ref grid) = tile_grid {
+                grid.map_luma(y_clean as f32, ux, uy) as i32
             } else {
                 y_clean as i32
             };
@@ -867,42 +914,48 @@ pub fn extract_argb_crop_to_rgb(
     let gain = night_gain.clamp(1.0, 2.8);
     let apply_gain = gain > 1.05;
 
-    let night_lut: Option<[u8; 256]> = if apply_gain {
-        let mut hist = [0u32; 256];
-        let mut count = 0u32;
-        let grid = 24usize;
-        for gy in 0..grid {
-            let sy = (sy0 + ((gy as f32 + 0.5) * ch / grid as f32) as usize).min(height - 1);
-            let row = sy * width;
-            for gx in 0..grid {
-                let sx = (sx0 + ((gx as f32 + 0.5) * cw / grid as f32) as usize).min(width - 1);
-                let px = argb[row + sx];
-                let r = ((px >> 16) & 0xFF) as u32;
-                let g = ((px >> 8) & 0xFF) as u32;
-                let b = (px & 0xFF) as u32;
-                let y_raw = ((77 * r + 150 * g + 29 * b) >> 8).min(255) as usize;
-                hist[y_raw] += 1;
-                count += 1;
+    let tile_grid: Option<NightTileGrid> = if apply_gain {
+        let mut tile_bins = [[[0u8; 25]; NIGHT_TILE_X]; NIGHT_TILE_Y];
+        for t_y in 0..NIGHT_TILE_Y {
+            for t_x in 0..NIGHT_TILE_X {
+                let mut k = 0usize;
+                for sy_i in 0..5 {
+                    let uy = (t_y as f32 + (sy_i as f32 + 0.5) / 5.0) / NIGHT_TILE_Y as f32;
+                    let sy = (sy0 + (uy * ch) as usize).min(height - 1);
+                    let row = sy * width;
+                    for sx_i in 0..5 {
+                        let ux = (t_x as f32 + (sx_i as f32 + 0.5) / 5.0) / NIGHT_TILE_X as f32;
+                        let sx = (sx0 + (ux * cw) as usize).min(width - 1);
+                        let px = argb[row + sx];
+                        let r = ((px >> 16) & 0xFF) as u32;
+                        let g = ((px >> 8) & 0xFF) as u32;
+                        let b = (px & 0xFF) as u32;
+                        tile_bins[t_y][t_x][k] = ((77 * r + 150 * g + 29 * b) >> 8).min(255) as u8;
+                        k += 1;
+                    }
+                }
             }
         }
-        Some(build_night_luma_lut(&hist, count, gain))
+        Some(NightTileGrid::from_samples(&tile_bins, gain))
     } else {
         None
     };
 
     for ty in 0..target_size {
-        let sy = (sy0 + ((ty as f32 + 0.5) * ch / target_size as f32) as usize).min(height - 1);
+        let uy = (ty as f32 + 0.5) / target_size as f32;
+        let sy = (sy0 + (uy * ch) as usize).min(height - 1);
         let row = sy * width;
         for tx in 0..target_size {
-            let sx = (sx0 + ((tx as f32 + 0.5) * cw / target_size as f32) as usize).min(width - 1);
+            let ux = (tx as f32 + 0.5) / target_size as f32;
+            let sx = (sx0 + (ux * cw) as usize).min(width - 1);
             let px = argb[row + sx];
             let r_f = ((px >> 16) & 0xFF) as f32;
             let g_f = ((px >> 8) & 0xFF) as f32;
             let b_f = (px & 0xFF) as f32;
-            let (r, g, b) = if let Some(ref lut) = night_lut {
-                let y_raw = ((0.299 * r_f + 0.587 * g_f + 0.114 * b_f) as usize).min(255);
-                let y_out = lut[y_raw] as f32;
-                let scale = if y_raw > 2 { (y_out / y_raw as f32).clamp(1.0, 6.5) } else { gain * 2.2 };
+            let (r, g, b) = if let Some(ref grid) = tile_grid {
+                let y_raw = (0.299 * r_f + 0.587 * g_f + 0.114 * b_f).clamp(0.0, 255.0);
+                let y_out = grid.map_luma(y_raw, ux, uy);
+                let scale = if y_raw > 2.0 { (y_out / y_raw).clamp(0.85, 6.5) } else { gain * 2.2 };
                 (
                     (r_f * scale).clamp(0.0, 255.0) as u8,
                     (g_f * scale).clamp(0.0, 255.0) as u8,
@@ -1595,5 +1648,41 @@ mod tests {
         let person_sample = rgb[(16 * 32 + 16) * 3];
         assert!(person_sample > 120, "Dark silhouette must lift >120 for MobileNetV1, got {}", person_sample);
         assert!(person_sample - bg_sample > 55, "Night contrast separation must be strong: bg={}, person={}", bg_sample, person_sample);
+    }
+
+    #[test]
+    fn night_tile_clahe_lifts_dark_person_despite_bright_streetlamp_glare() {
+        let w = 96usize;
+        let h = 64usize;
+        // Dark lit night street asphalt/background y=38
+        let mut y = vec![38u8; w * h];
+        // Blazing streetlamp glare (y=255) in upper-right sky tile (would crush a global p97 LUT!)
+        for sy in 2..16 {
+            for sx in 56..86 {
+                y[sy * w + sx] = 255;
+            }
+        }
+        // Dark-clothed walking person silhouette (y=12) in lower-center foreground tile
+        for py in 24..56 {
+            for px in 34..48 {
+                y[py * w + px] = 12;
+            }
+        }
+        let u = vec![128u8; (w / 2) * (h / 2)];
+        let v = vec![128u8; (w / 2) * (h / 2)];
+        let mut rgb = vec![0u8; 48 * 48 * 3];
+        extract_yuv420_crop_to_rgb_rotated(
+            &y, &u, &v, w, h, w, w / 2, 1, 0,
+            0.0, 0.0, 1.0, 1.0, 2.3,
+            &mut rgb, 48,
+        );
+        // Sample person coat center (x=20, y=30 in 48x48) vs adjacent lit street (x=10, y=30)
+        let person_px = rgb[(30 * 48 + 20) * 3] as i32;
+        let street_px = rgb[(30 * 48 + 10) * 3] as i32;
+        assert!(
+            street_px - person_px > 65,
+            "Local tile CLAHE must strongly separate dark silhouette from lit street even with y=255 lamp: street={}, person={}",
+            street_px, person_px
+        );
     }
 }

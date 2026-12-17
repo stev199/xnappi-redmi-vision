@@ -18,6 +18,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -25,10 +26,10 @@ import kotlin.math.roundToInt
 class ObjectDetectorEngine(private val context: Context) {
 
     companion object {
-        const val INPUT_SIZE = 300
+        const val INPUT_SIZE = 320
         private const val MODEL_ASSET = "detect.tflite"
         private const val LABELS_ASSET = "labelmap.txt"
-        private const val NUM_DETECTIONS = 10
+        private const val DEFAULT_MAX_DETECTIONS = 25
 
         fun mapLabelToCategory(rawLabel: String): TargetCategory? {
             return when (rawLabel.trim().lowercase()) {
@@ -38,6 +39,13 @@ class ObjectDetectorEngine(private val context: Context) {
                     TargetCategory.ANIMAL
                 else -> null
             }
+        }
+
+        fun mapClassIndexToLabel(rawClassIndex: Int, labels: List<String>): String? {
+            if (labels.isEmpty()) return null
+            val offset = if (labels[0].trim() == "???") 1 else 0
+            val idx = rawClassIndex + offset
+            return labels.getOrNull(idx)?.takeIf { it.trim() != "???" }
         }
 
         fun estimateDistanceMeters(normBoxHeight: Float, category: TargetCategory): Int {
@@ -109,7 +117,7 @@ class ObjectDetectorEngine(private val context: Context) {
                 val cutoff = if (overrideConfidence != null) {
                     baseCutoff
                 } else {
-                    (baseCutoff - confidenceRelaxOffset.coerceIn(0f, 0.20f)).coerceAtLeast(0.28f)
+                    (baseCutoff - confidenceRelaxOffset.coerceIn(0f, 0.22f)).coerceAtLeast(0.26f)
                 }
                 if (score < cutoff) continue
 
@@ -162,16 +170,27 @@ class ObjectDetectorEngine(private val context: Context) {
     private var currentBackend: AcceleratorMode = AcceleratorMode.CPU
     private var labels: List<String> = emptyList()
 
-    val rgbInputBuffer: ByteBuffer = ByteBuffer.allocateDirect(INPUT_SIZE * INPUT_SIZE * 3).apply {
+    @Volatile
+    var activeInputSize: Int = INPUT_SIZE
+        private set
+
+    private var maxDetections: Int = DEFAULT_MAX_DETECTIONS
+    private var locOutIdx: Int = 0
+    private var classesOutIdx: Int = 1
+    private var scoresOutIdx: Int = 2
+    private var numOutIdx: Int = 3
+
+    var rgbInputBuffer: ByteBuffer = ByteBuffer.allocateDirect(INPUT_SIZE * INPUT_SIZE * 3).apply {
         order(ByteOrder.nativeOrder())
     }
-    private val workerRgbBuffer: ByteBuffer = ByteBuffer.allocateDirect(INPUT_SIZE * INPUT_SIZE * 3).apply {
+        private set
+    private var workerRgbBuffer: ByteBuffer = ByteBuffer.allocateDirect(INPUT_SIZE * INPUT_SIZE * 3).apply {
         order(ByteOrder.nativeOrder())
     }
 
-    private val locations = Array(1) { Array(NUM_DETECTIONS) { FloatArray(4) } }
-    private val classes = Array(1) { FloatArray(NUM_DETECTIONS) }
-    private val scores = Array(1) { FloatArray(NUM_DETECTIONS) }
+    private var locations = Array(1) { Array(DEFAULT_MAX_DETECTIONS) { FloatArray(4) } }
+    private var classes = Array(1) { FloatArray(DEFAULT_MAX_DETECTIONS) }
+    private var scores = Array(1) { FloatArray(DEFAULT_MAX_DETECTIONS) }
     private val numDetections = FloatArray(1)
 
     @Synchronized
@@ -248,20 +267,14 @@ class ObjectDetectorEngine(private val context: Context) {
     private fun runWarmupBenchmark(): Float {
         val interp = interpreter ?: return -1f
         return try {
+            val reqBytes = activeInputSize * activeInputSize * 3
             workerRgbBuffer.rewind()
-            // Populate deterministic non-zero gradient bytes so delegates execute full quantized graph
-            for (i in 0 until INPUT_SIZE * INPUT_SIZE * 3) {
+            for (i in 0 until reqBytes) {
                 workerRgbBuffer.put(((i * 37) and 0xFF).toByte())
             }
             workerRgbBuffer.rewind()
             val inputs = arrayOf<Any>(workerRgbBuffer)
-            val outputs = HashMap<Int, Any>(4).apply {
-                put(0, locations)
-                put(1, classes)
-                put(2, scores)
-                put(3, numDetections)
-            }
-            // 2 warmup runs (JIT / OpenCL shader compilation / Hexagon DSP cache warm)
+            val outputs = buildOutputsMap()
             repeat(2) {
                 workerRgbBuffer.rewind()
                 interp.runForMultipleInputsOutputs(inputs, outputs)
@@ -278,6 +291,99 @@ class ObjectDetectorEngine(private val context: Context) {
             totalMs / runs.toFloat()
         } catch (_: Throwable) {
             -1f
+        }
+    }
+
+    private fun buildOutputsMap(): HashMap<Int, Any> = HashMap<Int, Any>(4).apply {
+        put(locOutIdx, locations)
+        put(classesOutIdx, classes)
+        put(scoresOutIdx, scores)
+        put(numOutIdx, numDetections)
+    }
+
+    private fun configureModelIOShapes(interp: Interpreter) {
+        try {
+            interp.allocateTensors()
+            val inShape = interp.getInputTensor(0).shape()
+            val detectedSize = if (inShape.size >= 3 && inShape[1] > 0) inShape[1] else INPUT_SIZE
+            if (detectedSize != activeInputSize || rgbInputBuffer.capacity() < detectedSize * detectedSize * 3) {
+                activeInputSize = detectedSize
+                val bytes = detectedSize * detectedSize * 3
+                rgbInputBuffer = ByteBuffer.allocateDirect(bytes).apply { order(ByteOrder.nativeOrder()) }
+                workerRgbBuffer = ByteBuffer.allocateDirect(bytes).apply { order(ByteOrder.nativeOrder()) }
+            }
+
+            val twoDimIndices = ArrayList<Int>(2)
+            var foundMaxDet = DEFAULT_MAX_DETECTIONS
+            for (idx in 0 until interp.outputTensorCount) {
+                val shape = interp.getOutputTensor(idx).shape()
+                when {
+                    shape.size == 3 && shape[2] == 4 -> {
+                        locOutIdx = idx
+                        foundMaxDet = shape[1].coerceIn(1, 100)
+                    }
+                    shape.size == 1 -> {
+                        numOutIdx = idx
+                    }
+                    shape.size == 2 -> {
+                        twoDimIndices.add(idx)
+                    }
+                }
+            }
+
+            if (foundMaxDet != maxDetections) {
+                maxDetections = foundMaxDet
+                locations = Array(1) { Array(foundMaxDet) { FloatArray(4) } }
+                classes = Array(1) { FloatArray(foundMaxDet) }
+                scores = Array(1) { FloatArray(foundMaxDet) }
+            }
+
+            if (twoDimIndices.size == 2) {
+                val idxA = twoDimIndices[0]
+                val idxB = twoDimIndices[1]
+                val nameA = interp.getOutputTensor(idxA).name().lowercase()
+                val nameB = interp.getOutputTensor(idxB).name().lowercase()
+                when {
+                    nameA.contains("score") || nameB.contains("class") || nameB.contains("category") -> {
+                        scoresOutIdx = idxA
+                        classesOutIdx = idxB
+                    }
+                    nameB.contains("score") || nameA.contains("class") || nameA.contains("category") -> {
+                        classesOutIdx = idxA
+                        scoresOutIdx = idxB
+                    }
+                    else -> {
+                        // Probe once with deterministic synthetic gradient to disambiguate classes vs scores
+                        classesOutIdx = idxA
+                        scoresOutIdx = idxB
+                        val bufA = Array(1) { FloatArray(foundMaxDet) }
+                        val bufB = Array(1) { FloatArray(foundMaxDet) }
+                        val bytes = activeInputSize * activeInputSize * 3
+                        workerRgbBuffer.rewind()
+                        for (i in 0 until bytes) {
+                            workerRgbBuffer.put(((i * 37) and 0xFF).toByte())
+                        }
+                        workerRgbBuffer.rewind()
+                        val probeOut = HashMap<Int, Any>(4).apply {
+                            put(locOutIdx, locations)
+                            put(idxA, bufA)
+                            put(idxB, bufB)
+                            put(numOutIdx, numDetections)
+                        }
+                        interp.runForMultipleInputsOutputs(arrayOf<Any>(workerRgbBuffer), probeOut)
+                        val aGt1 = bufA[0].any { it > 1.01f }
+                        val bGt1 = bufB[0].any { it > 1.01f }
+                        val aFrac = bufA[0].any { !it.isNaN() && abs(it - it.roundToInt()) > 1e-3f && it in 0f..1f }
+                        val bFrac = bufB[0].any { !it.isNaN() && abs(it - it.roundToInt()) > 1e-3f && it in 0f..1f }
+                        if ((bGt1 && !aGt1) || (aFrac && !bFrac)) {
+                            scoresOutIdx = idxA
+                            classesOutIdx = idxB
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Keep defaults if introspection is unavailable
         }
     }
 
@@ -301,7 +407,7 @@ class ObjectDetectorEngine(private val context: Context) {
             setUseXNNPACK(true)
         }
         var chosen = AcceleratorMode.CPU
-        var note = "4-thread XNNPACK INT8"
+        var note = "4-thread XNNPACK EfficientDet"
 
         try {
             when (requestedBackend) {
@@ -333,10 +439,12 @@ class ObjectDetectorEngine(private val context: Context) {
                 }
                 AcceleratorMode.CPU, AcceleratorMode.AUTO -> {
                     chosen = AcceleratorMode.CPU
-                    note = "4-thread XNNPACK INT8"
+                    note = "4-thread XNNPACK EfficientDet"
                 }
             }
-            interpreter = Interpreter(modelBuffer, options)
+            val interp = Interpreter(modelBuffer, options)
+            configureModelIOShapes(interp)
+            interpreter = interp
             currentBackend = chosen
         } catch (_: Throwable) {
             closeInterpreter()
@@ -344,7 +452,9 @@ class ObjectDetectorEngine(private val context: Context) {
                 setNumThreads(4)
                 setUseXNNPACK(true)
             }
-            interpreter = Interpreter(modelBuffer, cpuOptions)
+            val interp = Interpreter(modelBuffer, cpuOptions)
+            configureModelIOShapes(interp)
+            interpreter = interp
             currentBackend = AcceleratorMode.CPU
             note = "Hardware delegate unavailable (CPU fallback)"
         }
@@ -355,8 +465,10 @@ class ObjectDetectorEngine(private val context: Context) {
         synchronized(rgbInputBuffer) {
             rgbInputBuffer.rewind()
             workerRgbBuffer.rewind()
+            val limit = min(rgbInputBuffer.capacity(), workerRgbBuffer.capacity())
+            rgbInputBuffer.limit(limit)
             workerRgbBuffer.put(rgbInputBuffer)
-            rgbInputBuffer.rewind()
+            rgbInputBuffer.clear()
             workerRgbBuffer.rewind()
         }
     }
@@ -377,12 +489,7 @@ class ObjectDetectorEngine(private val context: Context) {
         val interp = interpreter ?: return Pair(emptyList(), 0f)
         workerRgbBuffer.rewind()
         val inputs = arrayOf<Any>(workerRgbBuffer)
-        val outputs = HashMap<Int, Any>(4).apply {
-            put(0, locations)
-            put(1, classes)
-            put(2, scores)
-            put(3, numDetections)
-        }
+        val outputs = buildOutputsMap()
 
         val t0 = SystemClock.elapsedRealtimeNanos()
         try {
@@ -392,17 +499,17 @@ class ObjectDetectorEngine(private val context: Context) {
         }
         val elapsedMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
 
-        val count = numDetections[0].toInt().coerceIn(0, NUM_DETECTIONS)
+        val count = numDetections[0].toInt().coerceIn(0, maxDetections)
         val cropW = (cropX1 - cropX0).coerceAtLeast(0.05f)
         val cropH = (cropY1 - cropY0).coerceAtLeast(0.05f)
-        val preCutoff = overrideConfidence ?: 0.18f
+        val preCutoff = overrideConfidence ?: 0.14f
         val rawCandidates = ArrayList<DetectionBox>(count)
 
         for (i in 0 until count) {
             val score = scores[0][i]
             if (score.isNaN() || score < preCutoff) continue
-            val classIdx = classes[0][i].toInt() + 1
-            val rawLabel = labels.getOrNull(classIdx) ?: continue
+            val rawClassIdx = classes[0][i].roundToInt()
+            val rawLabel = mapClassIndexToLabel(rawClassIdx, labels) ?: continue
             val category = mapLabelToCategory(rawLabel) ?: continue
 
             val loc = locations[0][i]
@@ -459,7 +566,7 @@ class ObjectDetectorEngine(private val context: Context) {
         return try {
             context.assets.open(LABELS_ASSET).bufferedReader().readLines()
         } catch (_: Throwable) {
-            listOf("???", "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck")
+            listOf("person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck")
         }
     }
 

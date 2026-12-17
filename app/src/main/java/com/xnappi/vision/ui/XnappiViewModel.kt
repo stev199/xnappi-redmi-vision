@@ -300,15 +300,15 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
          */
         fun computeNightAdaptation(profile: SensitivityProfile, avgLuma: Float): Pair<Float, Float> {
             if (profile.autoNightBoost) {
-                if (avgLuma >= 82f) return Pair(1.0f, 0f)
-                val gain = (1.0f + ((82f - avgLuma) / 54f) * 1.45f).coerceIn(1.0f, 2.45f)
-                val relax = if (avgLuma < 68f) {
-                    ((68f - avgLuma) / 48f * 0.18f).coerceIn(0.06f, 0.18f)
+                if (avgLuma >= 88f) return Pair(1.0f, 0f)
+                val gain = (1.0f + ((88f - avgLuma) / 56f) * 1.55f).coerceIn(1.0f, 2.55f)
+                val relax = if (avgLuma < 74f) {
+                    ((74f - avgLuma) / 52f * 0.22f).coerceIn(0.06f, 0.22f)
                 } else 0f
                 return Pair(gain, relax)
             }
-            val manualGain = profile.nightBoostGain.coerceIn(1.0f, 2.5f)
-            val manualRelax = if (manualGain > 1.25f) ((manualGain - 1.0f) * 0.10f).coerceIn(0f, 0.14f) else 0f
+            val manualGain = profile.nightBoostGain.coerceIn(1.0f, 2.55f)
+            val manualRelax = if (manualGain > 1.20f) ((manualGain - 1.0f) * 0.12f).coerceIn(0f, 0.18f) else 0f
             return Pair(manualGain, manualRelax)
         }
 
@@ -1271,9 +1271,9 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         avgLuma: Float = 128f
     ): List<DetectionBox> {
         if (nativeHandle == 0L) return boxes
-        val isNight = profile.autoNightBoost && avgLuma < 68f
-        val energyCutoff = if (isNight) 0.042f else 0.065f
-        val graceMs = if (isNight) 1100L else 800L
+        val isNight = profile.autoNightBoost && avgLuma < 74f
+        val energyCutoff = if (isNight) 0.036f else 0.065f
+        val graceMs = if (isNight) 1200L else 800L
         return boxes.filter { b ->
             val boxEnergy = NativeCore.nativeGetBoxMotionEnergy(nativeHandle, b.x0, b.y0, b.x1, b.y1)
             if (b.category == TargetCategory.CAR && profile.ignoreStationaryCars) {
@@ -1370,7 +1370,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                             yPlane.buffer, yOff, uPlane.buffer, uOff, vPlane.buffer, vOff,
                             w, h, yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
                             rot, px0, py0, px1, py1, probeGain,
-                            detector.rgbInputBuffer, ObjectDetectorEngine.INPUT_SIZE
+                            detector.rgbInputBuffer, detector.activeInputSize
                         )
                         detector.snapshotRgbBufferIntoWorker()
                     }
@@ -1411,7 +1411,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                     yPlane.buffer, yOff, uPlane.buffer, uOff, vPlane.buffer, vOff,
                     w, h, yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
                     rot, cx0, cy0, cx1, cy1, nightGain,
-                    detector.rgbInputBuffer, ObjectDetectorEngine.INPUT_SIZE
+                    detector.rgbInputBuffer, detector.activeInputSize
                 )
                 detector.snapshotRgbBufferIntoWorker()
             }
@@ -1571,11 +1571,12 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                     val px1 = if (useFullProbe) 1f else motion.cropX1
                     val py1 = if (useFullProbe) 1f else motion.cropY1
                     synchronized(detector.rgbInputBuffer) {
+                        val (probeGain, _) = computeNightAdaptation(profile, motion.avgLuma)
                         NativeCore.nativeExtractYuvCropToRgb(
                             yPlane.buffer, yOff, uPlane.buffer, uOff, vPlane.buffer, vOff,
                             w, h, yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
-                            rot, px0, py0, px1, py1, 1.0f,
-                            detector.rgbInputBuffer, ObjectDetectorEngine.INPUT_SIZE
+                            rot, px0, py0, px1, py1, probeGain,
+                            detector.rgbInputBuffer, detector.activeInputSize
                         )
                         detector.snapshotRgbBufferIntoWorker()
                     }
@@ -1616,7 +1617,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                     yPlane.buffer, yOff, uPlane.buffer, uOff, vPlane.buffer, vOff,
                     w, h, yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
                     rot, cx0, cy0, cx1, cy1, nightGain,
-                    detector.rgbInputBuffer, ObjectDetectorEngine.INPUT_SIZE
+                    detector.rgbInputBuffer, detector.activeInputSize
                 )
                 detector.snapshotRgbBufferIntoWorker()
             }
@@ -1722,10 +1723,11 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                     val px1 = if (useFullProbe) 1f else motion.cropX1
                     val py1 = if (useFullProbe) 1f else motion.cropY1
                     synchronized(detector.rgbInputBuffer) {
+                        val (probeGain, _) = computeNightAdaptation(profile, motion.avgLuma)
                         NativeCore.nativeExtractArgbCropToRgb(
                             snapCopy, frame.width, frame.height,
-                            px0, py0, px1, py1, 1.0f,
-                            detector.rgbInputBuffer, ObjectDetectorEngine.INPUT_SIZE
+                            px0, py0, px1, py1, probeGain,
+                            detector.rgbInputBuffer, detector.activeInputSize
                         )
                         detector.snapshotRgbBufferIntoWorker()
                     }
@@ -1765,7 +1767,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                 NativeCore.nativeExtractArgbCropToRgb(
                     snapCopy, frame.width, frame.height,
                     cx0, cy0, cx1, cy1, nightGain,
-                    detector.rgbInputBuffer, ObjectDetectorEngine.INPUT_SIZE
+                    detector.rgbInputBuffer, detector.activeInputSize
                 )
                 detector.snapshotRgbBufferIntoWorker()
             }

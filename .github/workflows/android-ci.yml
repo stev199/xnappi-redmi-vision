@@ -59,12 +59,13 @@ jobs:
           ls -lh ../app/src/main/jniLibs/arm64-v8a/libxnappi_core.so
           ls -lh ../app/src/main/jniLibs/x86_64/libxnappi_core.so
 
-      - name: Download Quantized TFLite COCO Detection Model
+      - name: Download EfficientDet-Lite0 TFLite Detection Model
         run: |
           mkdir -p app/src/main/assets
-          curl -fsSL -o /tmp/coco_ssd.zip "https://storage.googleapis.com/download.tensorflow.org/models/tflite/coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip"
-          unzip -o /tmp/coco_ssd.zip -d app/src/main/assets/
+          curl -fsSL -o app/src/main/assets/detect.tflite "https://storage.googleapis.com/download.tensorflow.org/models/tflite/task_library/object_detection/android/lite-model_efficientdet_lite0_detection_metadata_1.tflite"
+          python3 -c "import zipfile; zipfile.ZipFile('app/src/main/assets/detect.tflite').extract('labelmap.txt', 'app/src/main/assets')"
           ls -lh app/src/main/assets/detect.tflite app/src/main/assets/labelmap.txt
+          head -n 5 app/src/main/assets/labelmap.txt
 
       - name: Set up Gradle 8.7 & Generate Wrapper
         uses: gradle/actions/setup-gradle@v4
