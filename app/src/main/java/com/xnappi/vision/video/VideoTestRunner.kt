@@ -327,17 +327,11 @@ class VideoTestRunner(private val context: Context) {
                 }
                 delay((1000L / targetFps).coerceAtLeast(16L))
             }
-            true
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
-            false
         } finally {
             try { retriever.release() } catch (_: Throwable) {}
-        }
-
-        if (!ok && coroutineContext.isActive) {
-            runBuiltIn50mScenario(controls, onFrame)
         }
     }
 
