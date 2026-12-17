@@ -13,6 +13,11 @@ enum class AcceleratorMode(val label: String) {
     NNAPI("DSP / NNAPI")
 }
 
+enum class AiModelMode(val label: String, val modelAsset: String, val labelsAsset: String) {
+    FAST_30MS("Fast ~30ms", "detect.tflite", "labelmap.txt"),
+    NIGHT_DEEP("Deep Night", "detect_night.tflite", "labelmap_night.txt")
+}
+
 enum class FeedSource(val label: String) {
     CAMERA("Live Camera"),
     VIDEO_TEST("Video Test")

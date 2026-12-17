@@ -3,6 +3,7 @@ package com.xnappi.vision.ml
 import android.content.Context
 import android.os.SystemClock
 import com.xnappi.vision.model.AcceleratorMode
+import com.xnappi.vision.model.AiModelMode
 import com.xnappi.vision.model.BackendBenchmarkResult
 import com.xnappi.vision.model.DetectionBox
 import com.xnappi.vision.model.RoiConfig
@@ -26,10 +27,10 @@ import kotlin.math.roundToInt
 class ObjectDetectorEngine(private val context: Context) {
 
     companion object {
-        const val INPUT_SIZE = 320
+        const val INPUT_SIZE = 300
         private const val MODEL_ASSET = "detect.tflite"
         private const val LABELS_ASSET = "labelmap.txt"
-        private const val DEFAULT_MAX_DETECTIONS = 25
+        private const val DEFAULT_MAX_DETECTIONS = 10
 
         fun mapLabelToCategory(rawLabel: String): TargetCategory? {
             return when (rawLabel.trim().lowercase()) {
@@ -168,6 +169,7 @@ class ObjectDetectorEngine(private val context: Context) {
     private var interpreter: Interpreter? = null
     private var activeDelegate: Delegate? = null
     private var currentBackend: AcceleratorMode = AcceleratorMode.CPU
+    private var currentModelMode: AiModelMode = AiModelMode.FAST_30MS
     private var labels: List<String> = emptyList()
 
     @Volatile
@@ -180,6 +182,7 @@ class ObjectDetectorEngine(private val context: Context) {
     private var scoresOutIdx: Int = 2
     private var numOutIdx: Int = 3
 
+    val rgbBufferLock = Any()
     var rgbInputBuffer: ByteBuffer = ByteBuffer.allocateDirect(INPUT_SIZE * INPUT_SIZE * 3).apply {
         order(ByteOrder.nativeOrder())
     }
@@ -194,21 +197,28 @@ class ObjectDetectorEngine(private val context: Context) {
     private val numDetections = FloatArray(1)
 
     @Synchronized
-    fun benchmarkAndSelectFastest(requested: AcceleratorMode): Pair<AcceleratorMode, String> {
-        val (chosen, summary, _) = benchmarkAndSelectDetailed(requested)
+    fun benchmarkAndSelectFastest(
+        requested: AcceleratorMode,
+        modelMode: AiModelMode = currentModelMode
+    ): Pair<AcceleratorMode, String> {
+        val (chosen, summary, _) = benchmarkAndSelectDetailed(requested, modelMode)
         return Pair(chosen, summary)
     }
 
     @Synchronized
-    fun benchmarkAndSelectDetailed(requested: AcceleratorMode): Triple<AcceleratorMode, String, List<BackendBenchmarkResult>> {
-        if (labels.isEmpty()) {
-            labels = loadLabels()
+    fun benchmarkAndSelectDetailed(
+        requested: AcceleratorMode,
+        modelMode: AiModelMode = currentModelMode
+    ): Triple<AcceleratorMode, String, List<BackendBenchmarkResult>> {
+        if (modelMode != currentModelMode || labels.isEmpty()) {
+            currentModelMode = modelMode
+            labels = loadLabels(modelMode)
         }
         val candidates = listOf(AcceleratorMode.CPU, AcceleratorMode.NNAPI, AcceleratorMode.GPU)
         val rawResults = ArrayList<BackendBenchmarkResult>(candidates.size)
 
         for (cand in candidates) {
-            val (actual, statusNote) = initWithReason(cand, forceReinit = true)
+            val (actual, statusNote) = initWithReason(cand, modelMode = modelMode, forceReinit = true)
             if (actual != cand) {
                 rawResults.add(
                     BackendBenchmarkResult(
@@ -256,7 +266,7 @@ class ObjectDetectorEngine(private val context: Context) {
             rawResults.filter { it.supported }.minByOrNull { it.avgMs }?.mode ?: AcceleratorMode.CPU
         }
 
-        val chosen = initWithReason(winner, forceReinit = true).first
+        val chosen = initWithReason(winner, modelMode = modelMode, forceReinit = true).first
         val finalResults = rawResults.map { it.copy(isSelected = it.mode == chosen) }
         val summary = finalResults.joinToString(" · ") { res ->
             if (res.supported) "${res.mode.label}: ${res.avgMs.toInt()}ms" else "${res.mode.label}: N/A"
@@ -306,11 +316,13 @@ class ObjectDetectorEngine(private val context: Context) {
             interp.allocateTensors()
             val inShape = interp.getInputTensor(0).shape()
             val detectedSize = if (inShape.size >= 3 && inShape[1] > 0) inShape[1] else INPUT_SIZE
-            if (detectedSize != activeInputSize || rgbInputBuffer.capacity() < detectedSize * detectedSize * 3) {
-                activeInputSize = detectedSize
-                val bytes = detectedSize * detectedSize * 3
-                rgbInputBuffer = ByteBuffer.allocateDirect(bytes).apply { order(ByteOrder.nativeOrder()) }
-                workerRgbBuffer = ByteBuffer.allocateDirect(bytes).apply { order(ByteOrder.nativeOrder()) }
+            synchronized(rgbBufferLock) {
+                val reqBytes = detectedSize * detectedSize * 3
+                if (detectedSize != activeInputSize || rgbInputBuffer.capacity() != reqBytes) {
+                    activeInputSize = detectedSize
+                    rgbInputBuffer = ByteBuffer.allocateDirect(reqBytes).apply { order(ByteOrder.nativeOrder()) }
+                    workerRgbBuffer = ByteBuffer.allocateDirect(reqBytes).apply { order(ByteOrder.nativeOrder()) }
+                }
             }
 
             val twoDimIndices = ArrayList<Int>(2)
@@ -388,26 +400,31 @@ class ObjectDetectorEngine(private val context: Context) {
     }
 
     @Synchronized
-    fun init(requestedBackend: AcceleratorMode): AcceleratorMode =
-        initWithReason(requestedBackend, forceReinit = false).first
+    fun init(requestedBackend: AcceleratorMode, modelMode: AiModelMode = currentModelMode): AcceleratorMode =
+        initWithReason(requestedBackend, modelMode = modelMode, forceReinit = false).first
 
     @Synchronized
-    private fun initWithReason(requestedBackend: AcceleratorMode, forceReinit: Boolean): Pair<AcceleratorMode, String> {
-        if (labels.isEmpty()) {
-            labels = loadLabels()
+    private fun initWithReason(
+        requestedBackend: AcceleratorMode,
+        modelMode: AiModelMode = currentModelMode,
+        forceReinit: Boolean
+    ): Pair<AcceleratorMode, String> {
+        if (modelMode != currentModelMode || labels.isEmpty()) {
+            currentModelMode = modelMode
+            labels = loadLabels(modelMode)
         }
-        if (!forceReinit && interpreter != null && currentBackend == requestedBackend) {
+        if (!forceReinit && interpreter != null && currentBackend == requestedBackend && currentModelMode == modelMode) {
             return Pair(currentBackend, "Cached")
         }
         closeInterpreter()
 
-        val modelBuffer = loadModelFile() ?: return Pair(AcceleratorMode.CPU, "Model missing")
+        val modelBuffer = loadModelFile(modelMode) ?: return Pair(AcceleratorMode.CPU, "Model missing")
         val options = Interpreter.Options().apply {
             setNumThreads(4)
             setUseXNNPACK(true)
         }
         var chosen = AcceleratorMode.CPU
-        var note = "4-thread XNNPACK EfficientDet"
+        var note = if (modelMode == AiModelMode.FAST_30MS) "4-thread XNNPACK INT8" else "4-thread XNNPACK EfficientDet"
 
         try {
             when (requestedBackend) {
@@ -439,7 +456,7 @@ class ObjectDetectorEngine(private val context: Context) {
                 }
                 AcceleratorMode.CPU, AcceleratorMode.AUTO -> {
                     chosen = AcceleratorMode.CPU
-                    note = "4-thread XNNPACK EfficientDet"
+                    note = if (modelMode == AiModelMode.FAST_30MS) "4-thread XNNPACK INT8" else "4-thread XNNPACK EfficientDet"
                 }
             }
             val interp = Interpreter(modelBuffer, options)
@@ -462,11 +479,12 @@ class ObjectDetectorEngine(private val context: Context) {
     }
 
     fun snapshotRgbBufferIntoWorker() {
-        synchronized(rgbInputBuffer) {
+        synchronized(rgbBufferLock) {
             rgbInputBuffer.rewind()
             workerRgbBuffer.rewind()
             val limit = min(rgbInputBuffer.capacity(), workerRgbBuffer.capacity())
             rgbInputBuffer.limit(limit)
+            workerRgbBuffer.limit(limit)
             workerRgbBuffer.put(rgbInputBuffer)
             rgbInputBuffer.clear()
             workerRgbBuffer.rewind()
@@ -551,22 +569,33 @@ class ObjectDetectorEngine(private val context: Context) {
         return Pair(finalBoxes, elapsedMs)
     }
 
-    private fun loadModelFile(): MappedByteBuffer? {
+    private fun loadModelFile(modelMode: AiModelMode): MappedByteBuffer? {
         return try {
-            val fd = context.assets.openFd(MODEL_ASSET)
+            val fd = context.assets.openFd(modelMode.modelAsset)
             FileInputStream(fd.fileDescriptor).channel.use { channel ->
                 channel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
             }
         } catch (_: Throwable) {
-            null
+            try {
+                val fd = context.assets.openFd(MODEL_ASSET)
+                FileInputStream(fd.fileDescriptor).channel.use { channel ->
+                    channel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
+                }
+            } catch (_: Throwable) {
+                null
+            }
         }
     }
 
-    private fun loadLabels(): List<String> {
+    private fun loadLabels(modelMode: AiModelMode): List<String> {
         return try {
-            context.assets.open(LABELS_ASSET).bufferedReader().readLines()
+            context.assets.open(modelMode.labelsAsset).bufferedReader().readLines()
         } catch (_: Throwable) {
-            listOf("person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck")
+            try {
+                context.assets.open(LABELS_ASSET).bufferedReader().readLines()
+            } catch (_: Throwable) {
+                listOf("???", "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck")
+            }
         }
     }
 

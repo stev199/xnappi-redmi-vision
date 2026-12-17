@@ -3,6 +3,7 @@ package com.xnappi.vision.data
 import android.content.Context
 import android.content.SharedPreferences
 import com.xnappi.vision.model.AcceleratorMode
+import com.xnappi.vision.model.AiModelMode
 import com.xnappi.vision.model.AnalysisResolution
 import com.xnappi.vision.model.DetectionEvent
 import com.xnappi.vision.model.FeedSource
@@ -37,6 +38,7 @@ class ProfileStore(context: Context) {
         private const val KEY_CAMERA_PROFILE = "camera_profile_json"
         private const val KEY_VIDEO_PROFILE = "video_profile_json"
         private const val KEY_ACCEL_MODE = "accel_mode"
+        private const val KEY_AI_MODEL_MODE = "ai_model_mode"
         private const val KEY_PUSH_SETTINGS = "push_settings_json"
         private const val KEY_EVENTS = "events_json"
         private const val KEY_ARMED = "ui_armed"
@@ -375,6 +377,19 @@ class ProfileStore(context: Context) {
 
     fun saveAcceleratorMode(mode: AcceleratorMode) {
         writeEdit { putString(KEY_ACCEL_MODE, mode.name) }
+    }
+
+    fun loadAiModelMode(): AiModelMode {
+        val name = prefs.getString(KEY_AI_MODEL_MODE, AiModelMode.FAST_30MS.name) ?: AiModelMode.FAST_30MS.name
+        return try {
+            AiModelMode.valueOf(name)
+        } catch (_: Throwable) {
+            AiModelMode.FAST_30MS
+        }
+    }
+
+    fun saveAiModelMode(mode: AiModelMode) {
+        writeEdit { putString(KEY_AI_MODEL_MODE, mode.name) }
     }
 
     fun loadPushSettings(): PushSettings {

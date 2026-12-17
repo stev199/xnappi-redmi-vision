@@ -16,6 +16,7 @@ import com.xnappi.vision.hardware.ChipsetProfiler
 import com.xnappi.vision.media.MediaCaptureManager
 import com.xnappi.vision.ml.ObjectDetectorEngine
 import com.xnappi.vision.model.AcceleratorMode
+import com.xnappi.vision.model.AiModelMode
 import com.xnappi.vision.model.AnalysisResolution
 import com.xnappi.vision.model.AutoCalibResult
 import com.xnappi.vision.model.ChipsetInfo
@@ -99,6 +100,7 @@ data class XnappiUiState(
     val cameraProfile: SensitivityProfile = SensitivityProfile(),
     val videoProfile: SensitivityProfile = SensitivityProfile(),
     val requestedAccelerator: AcceleratorMode = AcceleratorMode.AUTO,
+    val aiModelMode: AiModelMode = AiModelMode.FAST_30MS,
     val chipsetInfo: ChipsetInfo? = null,
     val telemetry: SystemTelemetry = SystemTelemetry(),
     val detections: List<DetectionBox> = emptyList(),
@@ -598,6 +600,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             cameraProfile = store.loadCameraProfile(),
             videoProfile = store.loadVideoProfile(),
             requestedAccelerator = store.loadAcceleratorMode(),
+            aiModelMode = store.loadAiModelMode(),
             digitalZoomRatio = store.loadDigitalZoom(),
             pushSettings = store.loadPushSettings(),
             events = store.loadEvents()
@@ -614,7 +617,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             } catch (_: Throwable) {
                 0L
             }
-            val (winner, summary, details) = detector.benchmarkAndSelectDetailed(_uiState.value.requestedAccelerator)
+            val (winner, summary, details) = detector.benchmarkAndSelectDetailed(_uiState.value.requestedAccelerator, _uiState.value.aiModelMode)
             fastestBenchmarkedBackend = winner
             activeBackend = winner
             profiler.updateBenchmarkSummary(summary, details)
@@ -923,15 +926,24 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
         updateActiveProfile { it.copy(exposureEv = ev.coerceIn(-4, 4)) }
     }
 
+    fun setAiModelMode(mode: AiModelMode) {
+        store.saveAiModelMode(mode)
+        _uiState.update { it.copy(aiModelMode = mode) }
+        runComputeBenchmark(_uiState.value.requestedAccelerator, mode)
+    }
+
     fun setAcceleratorMode(mode: AcceleratorMode) {
         store.saveAcceleratorMode(mode)
         _uiState.update { it.copy(requestedAccelerator = mode) }
-        runComputeBenchmark(mode)
+        runComputeBenchmark(mode, _uiState.value.aiModelMode)
     }
 
-    fun runComputeBenchmark(mode: AcceleratorMode = _uiState.value.requestedAccelerator) {
+    fun runComputeBenchmark(
+        mode: AcceleratorMode = _uiState.value.requestedAccelerator,
+        modelMode: AiModelMode = _uiState.value.aiModelMode
+    ) {
         viewModelScope.launch(tfliteDispatcher) {
-            val (winner, summary, details) = detector.benchmarkAndSelectDetailed(mode)
+            val (winner, summary, details) = detector.benchmarkAndSelectDetailed(mode, modelMode)
             fastestBenchmarkedBackend = winner
             activeBackend = winner
             profiler.updateBenchmarkSummary(summary, details)
@@ -1364,7 +1376,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                     val py0 = if (useFullProbe) 0f else motion.cropY0
                     val px1 = if (useFullProbe) 1f else motion.cropX1
                     val py1 = if (useFullProbe) 1f else motion.cropY1
-                    synchronized(detector.rgbInputBuffer) {
+                    synchronized(detector.rgbBufferLock) {
                         val (probeGain, _) = computeNightAdaptation(profile, motion.avgLuma)
                         NativeCore.nativeExtractYuvCropToRgb(
                             yPlane.buffer, yOff, uPlane.buffer, uOff, vPlane.buffer, vOff,
@@ -1406,7 +1418,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             val cx1 = if (useFullScan) 1f else motion.cropX1
             val cy1 = if (useFullScan) 1f else motion.cropY1
 
-            synchronized(detector.rgbInputBuffer) {
+            synchronized(detector.rgbBufferLock) {
                 NativeCore.nativeExtractYuvCropToRgb(
                     yPlane.buffer, yOff, uPlane.buffer, uOff, vPlane.buffer, vOff,
                     w, h, yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
@@ -1570,7 +1582,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                     val py0 = if (useFullProbe) 0f else motion.cropY0
                     val px1 = if (useFullProbe) 1f else motion.cropX1
                     val py1 = if (useFullProbe) 1f else motion.cropY1
-                    synchronized(detector.rgbInputBuffer) {
+                    synchronized(detector.rgbBufferLock) {
                         val (probeGain, _) = computeNightAdaptation(profile, motion.avgLuma)
                         NativeCore.nativeExtractYuvCropToRgb(
                             yPlane.buffer, yOff, uPlane.buffer, uOff, vPlane.buffer, vOff,
@@ -1612,7 +1624,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             val cx1 = if (useFullScan) 1f else motion.cropX1
             val cy1 = if (useFullScan) 1f else motion.cropY1
 
-            synchronized(detector.rgbInputBuffer) {
+            synchronized(detector.rgbBufferLock) {
                 NativeCore.nativeExtractYuvCropToRgb(
                     yPlane.buffer, yOff, uPlane.buffer, uOff, vPlane.buffer, vOff,
                     w, h, yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
@@ -1722,7 +1734,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
                     val py0 = if (useFullProbe) 0f else motion.cropY0
                     val px1 = if (useFullProbe) 1f else motion.cropX1
                     val py1 = if (useFullProbe) 1f else motion.cropY1
-                    synchronized(detector.rgbInputBuffer) {
+                    synchronized(detector.rgbBufferLock) {
                         val (probeGain, _) = computeNightAdaptation(profile, motion.avgLuma)
                         NativeCore.nativeExtractArgbCropToRgb(
                             snapCopy, frame.width, frame.height,
@@ -1763,7 +1775,7 @@ class XnappiViewModel(application: Application) : AndroidViewModel(application) 
             val cx1 = if (useFullScan) 1f else motion.cropX1
             val cy1 = if (useFullScan) 1f else motion.cropY1
 
-            synchronized(detector.rgbInputBuffer) {
+            synchronized(detector.rgbBufferLock) {
                 NativeCore.nativeExtractArgbCropToRgb(
                     snapCopy, frame.width, frame.height,
                     cx0, cy0, cx1, cy1, nightGain,

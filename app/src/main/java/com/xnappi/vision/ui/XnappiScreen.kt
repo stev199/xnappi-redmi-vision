@@ -142,6 +142,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import com.xnappi.vision.model.AcceleratorMode
+import com.xnappi.vision.model.AiModelMode
 import com.xnappi.vision.model.AnalysisResolution
 import com.xnappi.vision.model.DetectionEvent
 import com.xnappi.vision.model.FeedSource
@@ -2334,6 +2335,15 @@ private fun HardwareSheet(viewModel: XnappiViewModel, state: XnappiUiState) {
                 }
             }
 
+            Text("AI Model Profile", fontSize = 11.sp, color = TextMuted)
+            SegmentedTrack(
+                options = AiModelMode.values().toList(),
+                selected = state.aiModelMode,
+                labelFor = { it.label },
+                accent = AccentEmerald,
+                onSelect = { viewModel.setAiModelMode(it) }
+            )
+            Text("Compute Delegate", fontSize = 11.sp, color = TextMuted)
             SegmentedTrack(
                 options = AcceleratorMode.values().toList(),
                 selected = state.requestedAccelerator,

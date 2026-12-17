@@ -685,26 +685,28 @@ const NIGHT_TILE_Y: usize = 4;
 
 struct NightTileGrid {
     lows: [[f32; NIGHT_TILE_X]; NIGHT_TILE_Y],
-    spans: [[f32; NIGHT_TILE_X]; NIGHT_TILE_Y],
-    gamma: f32,
-    gain: f32,
+    inv_spans_255: [[f32; NIGHT_TILE_X]; NIGHT_TILE_Y],
+    gamma_lut: [f32; 256],
+    shadow_lut: [f32; 256],
 }
 
 impl NightTileGrid {
     fn from_samples(tile_bins: &[[[u8; 25]; NIGHT_TILE_X]; NIGHT_TILE_Y], gain: f32) -> Self {
-        let mut all_vals = Vec::with_capacity(NIGHT_TILE_X * NIGHT_TILE_Y * 25);
+        let mut all_vals = [0u8; NIGHT_TILE_X * NIGHT_TILE_Y * 25];
+        let mut idx = 0usize;
         for row in tile_bins.iter() {
             for cell in row.iter() {
-                all_vals.extend_from_slice(cell);
+                all_vals[idx..idx + 25].copy_from_slice(cell);
+                idx += 25;
             }
         }
         all_vals.sort_unstable();
-        let global_p4 = all_vals[(all_vals.len() / 25).min(all_vals.len().saturating_sub(1))] as f32;
+        let global_p4 = all_vals[(all_vals.len() / 25).min(all_vals.len() - 1)] as f32;
         let min_span = (62.0 / gain.clamp(1.0, 2.8)).clamp(22.0, 48.0);
         let gamma = (1.0 / (1.0 + (gain - 1.0) * 1.15)).clamp(0.42, 0.90);
 
         let mut lows = [[0.0f32; NIGHT_TILE_X]; NIGHT_TILE_Y];
-        let mut spans = [[min_span; NIGHT_TILE_X]; NIGHT_TILE_Y];
+        let mut inv_spans_255 = [[255.0 / min_span; NIGHT_TILE_X]; NIGHT_TILE_Y];
 
         for ty in 0..NIGHT_TILE_Y {
             for tx in 0..NIGHT_TILE_X {
@@ -712,46 +714,53 @@ impl NightTileGrid {
                 sorted.sort_unstable();
                 let local_p5 = sorted[1] as f32;
                 let local_p92 = sorted[23] as f32;
-                // Anchor dark floor softly to global_p4 so dark subject interiors never hollow out,
-                // while using local_p92 ceiling so bright streetlamps in another tile never crush shadows.
                 let eff_low = local_p5 * 0.35 + global_p4 * 0.65;
                 let eff_high = local_p92.max(eff_low + min_span);
                 lows[ty][tx] = eff_low;
-                spans[ty][tx] = (eff_high - eff_low).max(16.0);
+                inv_spans_255[ty][tx] = 255.0 / (eff_high - eff_low).max(16.0);
             }
+        }
+
+        let mut gamma_lut = [0.0f32; 256];
+        let mut shadow_lut = [0.0f32; 256];
+        for i in 0..256 {
+            let n = i as f32 / 255.0;
+            gamma_lut[i] = n.powf(gamma) * 255.0 * 0.74;
+            shadow_lut[i] = ((i as f32 * gain) / 255.0).clamp(0.0, 1.0).powf(0.68) * 255.0 * 0.26;
         }
 
         Self {
             lows,
-            spans,
-            gamma,
-            gain,
+            inv_spans_255,
+            gamma_lut,
+            shadow_lut,
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn map_luma(&self, y_clean: f32, ux: f32, uy: f32) -> f32 {
         let fx = (ux.clamp(0.0, 1.0) * NIGHT_TILE_X as f32 - 0.5).clamp(0.0, (NIGHT_TILE_X - 1) as f32);
         let fy = (uy.clamp(0.0, 1.0) * NIGHT_TILE_Y as f32 - 0.5).clamp(0.0, (NIGHT_TILE_Y - 1) as f32);
-        let x0 = fx.floor() as usize;
-        let y0 = fy.floor() as usize;
+        let x0 = fx as usize;
+        let y0 = fy as usize;
         let x1 = (x0 + 1).min(NIGHT_TILE_X - 1);
         let y1 = (y0 + 1).min(NIGHT_TILE_Y - 1);
         let wx = fx - x0 as f32;
         let wy = fy - y0 as f32;
+        let iwx = 1.0 - wx;
+        let iwy = 1.0 - wy;
 
-        let l0 = self.lows[y0][x0] * (1.0 - wx) + self.lows[y0][x1] * wx;
-        let l1 = self.lows[y1][x0] * (1.0 - wx) + self.lows[y1][x1] * wx;
-        let eff_low = l0 * (1.0 - wy) + l1 * wy;
+        let l0 = self.lows[y0][x0] * iwx + self.lows[y0][x1] * wx;
+        let l1 = self.lows[y1][x0] * iwx + self.lows[y1][x1] * wx;
+        let eff_low = l0 * iwy + l1 * wy;
 
-        let s0 = self.spans[y0][x0] * (1.0 - wx) + self.spans[y0][x1] * wx;
-        let s1 = self.spans[y1][x0] * (1.0 - wx) + self.spans[y1][x1] * wx;
-        let eff_span = (s0 * (1.0 - wy) + s1 * wy).max(16.0);
+        let s0 = self.inv_spans_255[y0][x0] * iwx + self.inv_spans_255[y0][x1] * wx;
+        let s1 = self.inv_spans_255[y1][x0] * iwx + self.inv_spans_255[y1][x1] * wx;
+        let inv_span = s0 * iwy + s1 * wy;
 
-        let norm = ((y_clean - eff_low) / eff_span).clamp(0.0, 1.0);
-        let stretched = norm.powf(self.gamma) * 255.0;
-        let linear = ((y_clean * self.gain) / 255.0).clamp(0.0, 1.0).powf(0.68) * 255.0;
-        (stretched * 0.74 + linear * 0.26).clamp(0.0, 255.0)
+        let lut_idx = (((y_clean - eff_low) * inv_span) as i32).clamp(0, 255) as usize;
+        let y_idx = (y_clean as i32).clamp(0, 255) as usize;
+        (self.gamma_lut[lut_idx] + self.shadow_lut[y_idx]).clamp(0.0, 255.0)
     }
 }
 
