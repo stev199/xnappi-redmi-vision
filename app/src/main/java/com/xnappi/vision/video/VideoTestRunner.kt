@@ -260,7 +260,7 @@ class VideoTestRunner(private val context: Context) {
         onFrame: (VideoDecodedFrame) -> Unit
     ) {
         val retriever = MediaMetadataRetriever()
-        val ok = try {
+        try {
             retriever.setDataSource(context, videoUri)
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull()?.coerceAtLeast(1000L) ?: 10_000L
