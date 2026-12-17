@@ -78,7 +78,7 @@ jobs:
           chmod +x gradlew
           ./gradlew testDebugUnitTest --no-daemon
 
-      - name: Generate Release Signing Keystore & Build APKs
+      - name: Generate Release Signing Keystore & Build Verified APK
         run: |
           keytool -genkeypair -v -keystore /tmp/xnappi-release.jks \
             -alias xnappi -keyalg RSA -keysize 2048 -validity 10000 \
@@ -88,9 +88,15 @@ jobs:
           XNAPPI_KEYSTORE_PASS=xnappi2026 \
           XNAPPI_KEY_ALIAS=xnappi \
           XNAPPI_KEY_PASS=xnappi2026 \
+          XNAPPI_VERSION_CODE=${{ github.run_number }} \
+          XNAPPI_VERSION_NAME=1.0.${{ github.run_number }} \
           ./gradlew assembleRelease assembleDebug --no-daemon
-          cp app/build/outputs/apk/release/app-release.apk /tmp/camshield-redmi-note10pro-v1.0.0.apk
-          ls -lh /tmp/camshield-redmi-note10pro-v1.0.0.apk
+          APK_OUT="/tmp/camshield-v1.0.${{ github.run_number }}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$APK_OUT"
+          "$ANDROID_HOME/build-tools/34.0.0/zipalign" -c -v 4 "$APK_OUT" | tail -n 5
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose --print-certs "$APK_OUT"
+          "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging "$APK_OUT" | head -n 12
+          ls -lh "$APK_OUT" 
 
       - name: Enable KVM for Android Emulator (Manual Opt-In Only)
         if: github.event_name == 'workflow_dispatch' && inputs.run_emulator == true
@@ -116,7 +122,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: camshield-apk
-          path: /tmp/camshield-redmi-note10pro-v1.0.0.apk
+          path: /tmp/camshield-v1.0.${{ github.run_number }}.apk
 
       - name: Publish GitHub Release with Downloadable APK
         uses: softprops/action-gh-release@v2
@@ -124,7 +130,7 @@ jobs:
           tag_name: v1.0.${{ github.run_number }}
           name: CamShield v1.0.${{ github.run_number }} (Redmi Note 10 Pro · Kotlin + Rust)
           body: |
-            Fast verified build (`cargo test` + NDK `arm64-v8a` & `x86_64` + JVM unit tests + signed release APK).
+            Fast verified build (`cargo test` + NDK `arm64-v8a` & `x86_64` + JVM unit tests + `apksigner` & `zipalign` verified APK).
             - Target: Redmi Note 10 Pro (Snapdragon 732G / Adreno 618, `arm64-v8a`) + `x86_64`
-            - Pipeline: Rust NDK AE-compensated Stage-1 motion + strict ROI/confidence/motion gate + Full-config place auto-calibration
-          files: /tmp/camshield-redmi-note10pro-v1.0.0.apk
+            - Pipeline: EfficientDet-Lite0 + Rust Tile CLAHE Night Vision + Portrait/Landscape Studio
+          files: /tmp/camshield-v1.0.${{ github.run_number }}.apk

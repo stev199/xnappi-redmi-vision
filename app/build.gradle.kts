@@ -11,8 +11,8 @@ android {
         applicationId = "com.xnappi.vision"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = System.getenv("XNAPPI_VERSION_CODE")?.toIntOrNull() ?: 22
+        versionName = System.getenv("XNAPPI_VERSION_NAME") ?: "1.0.22"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -28,6 +28,9 @@ android {
 
     signingConfigs {
         create("ciRelease") {
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
             val ksPath = System.getenv("XNAPPI_KEYSTORE_PATH")
             if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
                 storeFile = file(ksPath)
